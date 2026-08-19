@@ -119,39 +119,46 @@ def main() -> None:
                 sys.stdout.flush()
         print()
     finally:
+        # gaze_estimator is deliberately kept open here: the K-averaging
+        # analysis below still needs infer_normalized_angles(), which requires
+        # the loaded model/session. It is closed in the outer finally instead.
         camera.stop()
         landmarker.close()
+
+    try:
+        n = len(normalized_crops)
+        if n < args.max_k + 10:
+            print(
+                f"Only {n} usable frames captured -- too few for a reliable comparison. "
+                "Check that your face was detected steadily (lighting, framing) and try again."
+            )
+            return
+
+        print(
+            f"\n{n} usable frames captured. Computing angular jitter for K = 1..{args.max_k}...\n"
+        )
+
+        # K=1 is the plain per-frame baseline (a "window" of one crop, i.e. the
+        # crop itself, re-run through the same infer_normalized_angles path used
+        # for every other K -- this keeps all K values exactly comparable rather
+        # than mixing camera-space and normalized-space angle conventions).
+        for k in range(1, args.max_k + 1):
+            vectors = []
+            for i in range(k - 1, n):
+                window = normalized_crops[i - k + 1 : i + 1]
+                averaged = np.clip(np.mean(window, axis=0), 0, 255).astype(np.uint8)
+                pitch_rad, yaw_rad, _ = gaze_estimator.infer_normalized_angles(averaged)
+                vectors.append(gaze_angles_to_vector(pitch_rad, yaw_rad))
+            vectors = np.asarray(vectors)
+            center = np.median(vectors, axis=0)
+            jitter_deg = _angular_deg(vectors, center)
+            added_lag_ms = (k - 1) * 1000.0 / 30.0
+            print(
+                f"  K={k}  (~{added_lag_ms:4.0f}ms added lag @30fps):  "
+                f"P90 angular jitter = {_p90(jitter_deg):.3f} deg  (n={len(vectors)})"
+            )
+    finally:
         gaze_estimator.close()
-
-    n = len(normalized_crops)
-    if n < args.max_k + 10:
-        print(
-            f"Only {n} usable frames captured -- too few for a reliable comparison. "
-            "Check that your face was detected steadily (lighting, framing) and try again."
-        )
-        return
-
-    print(f"\n{n} usable frames captured. Computing angular jitter for K = 1..{args.max_k}...\n")
-
-    # K=1 is the plain per-frame baseline (a "window" of one crop, i.e. the
-    # crop itself, re-run through the same infer_normalized_angles path used
-    # for every other K -- this keeps all K values exactly comparable rather
-    # than mixing camera-space and normalized-space angle conventions).
-    for k in range(1, args.max_k + 1):
-        vectors = []
-        for i in range(k - 1, n):
-            window = normalized_crops[i - k + 1 : i + 1]
-            averaged = np.clip(np.mean(window, axis=0), 0, 255).astype(np.uint8)
-            pitch_rad, yaw_rad, _ = gaze_estimator.infer_normalized_angles(averaged)
-            vectors.append(gaze_angles_to_vector(pitch_rad, yaw_rad))
-        vectors = np.asarray(vectors)
-        center = np.median(vectors, axis=0)
-        jitter_deg = _angular_deg(vectors, center)
-        added_lag_ms = (k - 1) * 1000.0 / 30.0
-        print(
-            f"  K={k}  (~{added_lag_ms:4.0f}ms added lag @30fps):  "
-            f"P90 angular jitter = {_p90(jitter_deg):.3f} deg  (n={len(vectors)})"
-        )
 
 
 if __name__ == "__main__":
