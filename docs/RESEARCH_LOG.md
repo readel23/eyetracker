@@ -453,3 +453,70 @@ recorded calibration run can be attributed to its actual geometry path via
 `report["recorded_camera_geometry"]["source"]`, so Finding 4's real-world
 contribution (once a session actually falls back to Path B) is now directly
 measurable rather than only architecturally implied.
+
+## 2026-08-19 (continued 3) — Follow-up 1 executed: RAW jitter is not physiological
+
+User ran the live-camera experiment proposed in Follow-up 1: two 30-second CSV
+recordings via the app's "Record CSV" button, no calibration active (so
+`raw_x`/`raw_y` in the CSV is the pure pre-personal-calibration RAW ray/plane
+intersection), fixating one screen point under two conditions -- (a) `live_eye.csv`,
+a real live face, (b) `rigid_photo.csv`, a photo of a face held in front of the
+camera at roughly the same position, meant to be a rigid, zero-microsaccade
+control. Analyzed with the new `scripts/analyze_recording_jitter.py`.
+
+**Naive whole-recording P90 jitter was actively misleading**: `rigid_photo.csv`
+showed *higher* jitter than `live_eye.csv` (RAW screen 45.9px vs 38.5px, head-pose
+0.662deg vs 0.540deg). The giveaway that this was an artifact rather than the
+real answer: whole-recording head-translation range was 28.5/13.3/35.3mm for
+`rigid_photo.csv` vs only 1.8/3.8/4.4mm for `live_eye.csv` -- the "rigid" photo was
+evidently hand-held and drifted from hand tremor/fatigue over 30 seconds, exactly
+the kind of self-deception the project's rules warn against (a superficial number
+that would have supported the wrong conclusion).
+
+Corrected by computing jitter in a short causal 0.5-second local window (matching
+the real ~0.45s per-target collection duration used in live calibration) instead of
+over the whole recording, which cancels slow drift and isolates fast frame-to-frame
+noise:
+
+| | local (0.5s) RAW screen P90 (px) | local head-pose P90 (deg) | local head-translation P90 (mm) |
+|---|---|---|---|
+| live_eye | 23.3 | 0.022 | 0.15 |
+| rigid_photo | 25.1 | 0.057 | 0.51 |
+
+With the drift artifact removed, **local jitter is statistically the same between a
+live eye and a completely rigid, zero-microsaccade photo** (23.3 vs 25.1px; the
+small residual gap is consistent with, if anything, leftover micro-tremor from
+hand-holding the photo -- local raw-jitter vs local-translation-jitter correlation
+was 0.38 for the photo vs 0.03 for the live face, i.e. some of the photo's own
+residual jitter is itself explained by tiny remaining hand movement, not owed back
+to the live-eye side).
+
+**Conclusion: physiological microsaccades are not the dominant, or even a
+detectable, contributor to the RAW angular jitter identified in Findings 2/3.**
+Combined with the three earlier results -- landmark 2D detection jitter negligible
+(Finding 2, ~0.5px, and confirmed here again via the near-zero head-pose jitter in
+both conditions), solvePnP head-pose jitter negligible (Finding 2), and ONNX
+inference deterministic on an identical input tensor (Finding 3) -- this narrows
+the noise's entry point by elimination to **genuine frame-to-frame pixel-level
+variation in the captured/normalized face crop itself** (camera sensor noise,
+auto-exposure/auto-gain hunting, webcam video compression), which the CNN, despite
+being individually deterministic, amplifies into a non-trivial angular swing. This
+redirects the highest-leverage next lever away from geometry/eye-anchor
+personalization (which cannot touch this noise source) and toward either
+stabilizing the camera's exposure/gain during capture, or reducing the model's
+sensitivity to small input perturbations (e.g. multi-frame input averaging before
+inference, rather than only smoothing its output as tested earlier -- the earlier
+output-smoothing test's modest, plateauing improvement (~12-14%, Finding 2's
+pre-smoothing experiment) is now better explained: if the noise has any
+frame-to-frame temporal correlation (plausible for auto-exposure/gain control loops
+or block-based video compression), a short median filter on the output angle would
+under-remove it exactly as observed, whereas averaging further upstream, at the
+input, might not).
+
+Caveat carried forward honestly: this test's rigid-photo control had a real,
+measured confound (hand tremor) that had to be corrected for post hoc rather than
+avoided by protocol. A cleaner repeat -- photo taped to a wall or propped on a fixed
+stand instead of hand-held -- would remove the need for the local-window correction
+and is worth doing before treating this finding as fully closed, though the
+qualitative conclusion (no meaningful live-vs-rigid gap once drift is controlled for)
+is already unlikely to reverse given the size of the effect.
