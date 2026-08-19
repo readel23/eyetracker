@@ -317,26 +317,7 @@ class ETHXGazeEstimator(GazeEstimator):
             flags=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_REPLICATE,
         )
-        model_input = self._prepare_input(normalized_face)
-        if self._ort_session is not None:
-            angles_output, embedding_output = self._ort_session.run(
-                ["angles", "embedding"], {"input": model_input}
-            )
-            output = angles_output[0]
-            embedding = embedding_output[0]
-        else:
-            assert self.model is not None
-            tensor = self._torch.from_numpy(model_input).to(self.device)
-            if self.device.type == "cpu":
-                tensor = tensor.contiguous(memory_format=self._torch.channels_last)
-            with self._torch.inference_mode():
-                angles_tensor, embedding_tensor = self.model(tensor)
-                output = angles_tensor.detach().cpu().numpy()[0]
-                embedding = embedding_tensor.detach().cpu().numpy()[0]
-        embedding = np.asarray(embedding, dtype=np.float64).reshape(-1)
-        if embedding.shape != (self._EMBEDDING_SIZE,) or not np.all(np.isfinite(embedding)):
-            raise RuntimeError("ETH-XGaze produced an invalid appearance embedding")
-        pitch_rad, yaw_rad = (float(output[0]), float(output[1]))
+        pitch_rad, yaw_rad, embedding = self.infer_normalized_angles(normalized_face)
         normalized_vector = gaze_angles_to_vector(pitch_rad, yaw_rad)
         camera_vector = denormalize_gaze_vector(normalized_vector, normalizing_rotation)
         pitch_camera, yaw_camera = gaze_vector_to_angles(camera_vector)
@@ -362,6 +343,40 @@ class ETHXGazeEstimator(GazeEstimator):
             left_eye_input_confidence=(left_eye.confidence if left_eye is not None else 0.0),
             right_eye_input_confidence=(right_eye.confidence if right_eye is not None else 0.0),
         )
+
+    def infer_normalized_angles(
+        self, normalized_face_bgr: NDArray[np.uint8]
+    ) -> tuple[float, float, NDArray[np.float64]]:
+        """Run the CNN on an already head-pose-normalized face crop.
+
+        Returns `(pitch_rad, yaw_rad, embedding)` in the ETH-XGaze normalized
+        frame, before camera-space denormalization. Exposed publicly (as
+        opposed to inlined in `predict`) so research tooling can feed it a
+        crop that was not produced by the normal per-frame `predict` path --
+        for example an average of several consecutive normalized crops, to
+        study the model's sensitivity to input-level noise (see
+        scripts/experiment_input_averaging.py and docs/RESEARCH_LOG.md).
+        """
+        model_input = self._prepare_input(normalized_face_bgr)
+        if self._ort_session is not None:
+            angles_output, embedding_output = self._ort_session.run(
+                ["angles", "embedding"], {"input": model_input}
+            )
+            output = angles_output[0]
+            embedding = embedding_output[0]
+        else:
+            assert self.model is not None
+            tensor = self._torch.from_numpy(model_input).to(self.device)
+            if self.device.type == "cpu":
+                tensor = tensor.contiguous(memory_format=self._torch.channels_last)
+            with self._torch.inference_mode():
+                angles_tensor, embedding_tensor = self.model(tensor)
+                output = angles_tensor.detach().cpu().numpy()[0]
+                embedding = embedding_tensor.detach().cpu().numpy()[0]
+        embedding = np.asarray(embedding, dtype=np.float64).reshape(-1)
+        if embedding.shape != (self._EMBEDDING_SIZE,) or not np.all(np.isfinite(embedding)):
+            raise RuntimeError("ETH-XGaze produced an invalid appearance embedding")
+        return float(output[0]), float(output[1]), embedding
 
     def _prepare_input(self, image_bgr: NDArray[np.uint8]) -> NDArray[np.float32]:
         rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
