@@ -233,6 +233,18 @@ def test_auto_geometry_is_scored_on_independent_raw_ray_intersections() -> None:
         evaluation.baseline_metrics.median_error_px * 0.25
     )
     np.testing.assert_allclose(evaluation.monitor.camera_offset_mm[:2], true_offset[:2], atol=4.0)
+    # This solver never observes camera rotation (it is not part of the fit in
+    # estimate_camera_offset), so the accepted candidate must carry an honest,
+    # distinct provenance label rather than silently inheriting whatever the
+    # input monitor's camera_geometry_source happened to be. See auto_geometry.py.
+    assert evaluation.monitor.camera_geometry_source == "automatic-xyz-only"
+    assert evaluation.monitor.camera_geometry_observations == evaluation.estimate.sample_count
+    assert (
+        evaluation.monitor.camera_geometry_residual_mm == evaluation.estimate.median_ray_residual_mm
+    )
+    np.testing.assert_array_equal(
+        evaluation.monitor.camera_rotation_deg, monitor.camera_rotation_deg
+    )
 
 
 def test_auto_geometry_rejects_static_fit_that_disagrees_with_translation_probe() -> None:

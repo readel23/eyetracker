@@ -102,6 +102,31 @@ def test_live_3d_scene_identifies_automatic_extrinsics_observations() -> None:
     app.processEvents()
 
 
+def test_live_3d_scene_discloses_unobserved_rotation_for_xyz_only_geometry() -> None:
+    app = QApplication.instance() or QApplication([])
+    app.setQuitOnLastWindowClosed(False)
+    monitor = replace(
+        MonitorGeometry.from_config(ScreenConfig()),
+        camera_geometry_source="automatic-xyz-only",
+        camera_geometry_confidence=0.0,
+        camera_geometry_residual_mm=6.2,
+        camera_geometry_observations=180,
+    )
+    dialog = GeometrySceneDialog(lambda: monitor, lambda: _FakeTracker(), language="en")
+    dialog.show()
+    app.processEvents()
+
+    info = dialog.info.text()
+    assert "automatic-xyz-only" in info
+    # The whole point of this source label is that it must not read like the
+    # rotation-observed automatic paths: the scene must say plainly that
+    # camera rotation/tilt is not measured here.
+    assert "rotation" in info.lower() and "not observed" in info.lower()
+
+    dialog.close()
+    app.processEvents()
+
+
 def test_experimental_scene_labels_candidate_and_personal_eye_model() -> None:
     app = QApplication.instance() or QApplication([])
     app.setQuitOnLastWindowClosed(False)

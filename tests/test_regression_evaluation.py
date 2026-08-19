@@ -264,6 +264,13 @@ def test_calibration_replay_refits_extrinsics_from_preserved_neural_raw(tmp_path
     assert replay["median_residual_mm"] < 2.0
     assert report["stages"]["current_extrinsics_physical"]["overall"]["median_px"] < 3.0
 
+    # The as-recorded provenance of the geometry actually used to capture this
+    # run must be surfaced even when (as here) no fresh in-memory refit is
+    # requested, so a saved run can always be attributed to the geometry path
+    # that produced it without depending on refit_current succeeding.
+    recorded_geometry = report["recorded_camera_geometry"]
+    assert recorded_geometry["source"] == true_monitor.camera_geometry_source == "fallback-config"
+
 
 def test_calibration_report_reprojects_independent_head_pose_evidence(tmp_path) -> None:
     monitor = MonitorGeometry(1920, 1080, 531.0, 299.0, np.zeros(3))

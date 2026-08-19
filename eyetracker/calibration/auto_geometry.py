@@ -347,6 +347,19 @@ def evaluate_auto_geometry(
         camera_offset_mm=estimate.offset_mm,
         camera_origin_scale=estimate.origin_scale,
         gaze_bias_rotation=estimate.gaze_bias_rotation,
+        # This solver only fits translation/scale/bias-rotation from static
+        # screen-target rays; camera_rotation_deg is deliberately left as the
+        # caller's existing value because this candidate has no independent
+        # observation of camera tilt (see estimate_camera_offset). Recording an
+        # honest, distinct source label -- rather than silently inheriting
+        # whatever provenance the input `monitor` already carried -- lets
+        # downstream diagnostics and the 3D scene tell this DOF-incomplete
+        # fallback apart from the rotation-observed automatic paths in
+        # camera_extrinsics.py.
+        camera_geometry_source="automatic-xyz-only",
+        camera_geometry_confidence=0.0,
+        camera_geometry_residual_mm=estimate.median_ray_residual_mm,
+        camera_geometry_observations=estimate.sample_count,
     )
 
     def raw_observations(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -1624,6 +1625,17 @@ def evaluate_recorded_run(path: Path, *, refit_current: bool = True) -> dict[str
         ),
         "raw_available": raw_available,
         "selected_current_screen_model": selected_current,
+        # As-recorded provenance of the geometry actually used to produce this
+        # run's numbers -- always available (it is written unconditionally by
+        # run_store.py at capture time), unlike current_extrinsics_replay below
+        # which is only populated when a fresh in-memory refit succeeds. This is
+        # the field to read to know whether a rotation-observed automatic path
+        # (camera_extrinsics.py, sources starting "measured-mount+" or exactly
+        # "automatic-screen-facing-head-pose"/"automatic-five-anchor-head-pose"),
+        # the DOF-incomplete XYZ-only fallback (auto_geometry.py, source
+        # "automatic-xyz-only"), or the generic fallback-config constant
+        # produced this run.
+        "recorded_camera_geometry": metadata.get("camera_extrinsics"),
         "current_extrinsics_replay": current_extrinsics,
         "current_personal_ray_replay": current_personal_ray,
         "head_pose_reprojection": head_pose_reprojection,
@@ -1670,6 +1682,17 @@ def build_report(paths: list[Path], *, refit_current: bool = True) -> dict[str, 
         "runs_with_temporal_display_trace": sum(
             bool(run["temporal_filter"].get("available")) for run in runs
         ),
+        "recorded_camera_geometry_source_counts": {
+            source: count
+            for source, count in sorted(
+                Counter(
+                    run["recorded_camera_geometry"]["source"]
+                    for run in runs
+                    if isinstance(run.get("recorded_camera_geometry"), dict)
+                    and "source" in run["recorded_camera_geometry"]
+                ).items()
+            )
+        },
     }
     return {"evaluation_version": EVALUATION_VERSION, "coverage": coverage, "runs": runs}
 

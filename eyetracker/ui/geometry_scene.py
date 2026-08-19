@@ -606,6 +606,24 @@ class GeometrySceneDialog(QDialog):
                     ),
                 ]
             )
+        elif monitor.camera_geometry_source == "automatic-xyz-only":
+            lines.extend(
+                [
+                    self._tr(
+                        "Observation basis: known screen targets, lens fixation and measured eye-origin parallax."
+                    ),
+                    self._tr(
+                        "Automatic camera XYZ/scale estimate is active; manual XYZ is not used."
+                    ),
+                    self._tr(
+                        "Camera rotation/tilt is NOT observed by this candidate and was left at its "
+                        "prior value. A real physical tilt will bias accuracy away from the screen "
+                        "center/neutral pose even though this estimate was accepted; the "
+                        "screen-facing-head-pose or measured-mount paths measure rotation directly "
+                        "and are preferred when their gates pass."
+                    ),
+                ]
+            )
         elif monitor.camera_geometry_source.startswith("automatic"):
             lines.extend(
                 [
