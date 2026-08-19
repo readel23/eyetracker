@@ -219,6 +219,20 @@ def _fit_pinhole(
         | cv2.CALIB_FIX_K2
         | cv2.CALIB_FIX_K3
         | cv2.CALIB_ZERO_TANGENT_DIST
+        # A face occupies only the central image region, where focal length and
+        # principal point are strongly correlated and the principal point is
+        # effectively unidentifiable: it absorbs landmark noise instead of
+        # measuring real sensor/lens decentring. Measured on a real recorded
+        # session (docs/RESEARCH_LOG.md): letting it float moved the principal
+        # point 67 px (9% of frame height) off centre while improving RMS by
+        # only 5.4% (0.861 -> 0.817 px), and the solver still reported a
+        # confident 14 px uncertainty for it. Sensor-to-lens decentring is a
+        # manufacturing tolerance normally well under 2% of the frame, so a
+        # 9% offset is far more likely to be fitted noise than real optics.
+        # Constraining it leaves focal length better conditioned. A
+        # checkerboard profile (scripts/calibrate_camera.py) still estimates
+        # the principal point properly and takes precedence when available.
+        | cv2.CALIB_FIX_PRINCIPAL_POINT
     )
     try:
         rms, matrix, _, _, _, intrinsic_std, _, per_view = cv2.calibrateCameraExtended(
@@ -403,14 +417,23 @@ def estimate_automatic_intrinsics(
             "automatic intrinsics disagree with the independent facial rotation "
             f"({rotation_median:.1f}/{rotation_p95:.1f} deg)"
         )
+    # The principal point is now constrained to the image centre in
+    # _fit_pinhole, so its split repeatability and its reported uncertainty are
+    # both identically zero and no longer measure anything. Leaving them in the
+    # product would multiply by exp(0) = 1 twice and silently inflate the score
+    # relative to the free-principal-point era purely by dropping penalties,
+    # which is exactly the "confidence depends on how many diagnostics happened
+    # to be reported" failure mode already documented in camera_extrinsics.py.
+    # They are therefore removed rather than left vacuous. NOTE: this makes the
+    # resulting number non-comparable with confidences recorded by earlier
+    # versions; it is a relative quality score, and nothing currently gates on
+    # an absolute threshold (see docs/RESEARCH_LOG.md).
     confidence = float(
         np.clip(
             math.exp(-fit.rms / 2.0)
             * math.exp(-p95 / 3.0)
             * math.exp(-split_focal / 0.08)
-            * math.exp(-split_principal / (0.06 * math.hypot(width, height)))
-            * math.exp(-fit.focal_uncertainty_relative / 0.10)
-            * math.exp(-fit.principal_point_uncertainty_px / max(principal_limit, 1e-9)),
+            * math.exp(-fit.focal_uncertainty_relative / 0.10),
             0.0,
             1.0,
         )

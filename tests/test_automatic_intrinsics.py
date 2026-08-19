@@ -62,6 +62,20 @@ def test_multiview_face_intrinsics_recovers_stable_pinhole_model() -> None:
     np.testing.assert_array_equal(estimate.intrinsics.distortion, np.zeros(5))
 
 
+def test_multiview_face_intrinsics_constrains_the_principal_point_to_the_image_centre() -> None:
+    """A face only covers the image centre, where the principal point is not
+    identifiable and merely absorbs landmark noise. It must stay pinned to the
+    geometric centre so focal length remains well conditioned, even when the
+    synthetic truth is deliberately offset from it (638/361 here)."""
+    estimate = estimate_automatic_intrinsics(_synthetic_observations(), camera_index=3)
+
+    assert estimate.intrinsics.matrix[0, 2] == pytest.approx(1280.0 / 2.0)
+    assert estimate.intrinsics.matrix[1, 2] == pytest.approx(720.0 / 2.0)
+    # A pinned parameter has no fitted spread, so it must not keep contributing
+    # a penalty term that would silently inflate the reported confidence.
+    assert estimate.principal_point_uncertainty_px == pytest.approx(0.0)
+
+
 def test_intrinsics_ignore_non_rigid_eye_and_jaw_shape_mismatch() -> None:
     observations = []
     # The chin and eye corners vary with identity, eyelid motion and tracking
