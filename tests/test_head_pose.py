@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+import math
+
+import cv2
+import numpy as np
+import pytest
+
+from eyetracker.vision.geometry import rotation_matrix_to_euler_degrees
+from eyetracker.vision.head_pose import (
+    SolvePnPHeadPoseEstimator,
+    rotation_from_facial_transformation,
+)
+from eyetracker.vision.models import FaceObservation
+
+
+def _synthetic_face(noise_px: float = 0.0) -> FaceObservation:
+    width, height = 1280, 720
+    matrix = np.asarray([[1280.0, 0.0, width / 2.0], [0.0, 1280.0, height / 2.0], [0.0, 0.0, 1.0]])
+    rotation = np.asarray([[0.04], [0.12], [-0.02]], dtype=np.float64)
+    translation = np.asarray([[10.0], [-5.0], [650.0]], dtype=np.float64)
+    projected, _ = cv2.projectPoints(
+        SolvePnPHeadPoseEstimator.MODEL_POINTS,
+        rotation,
+        translation,
+        matrix,
+        np.zeros(4),
+    )
+    pixels = np.zeros((478, 3), dtype=np.float64)
+    selected = projected.reshape(-1, 2)
+    if noise_px:
+        selected = selected.copy()
+        selected[0] += np.asarray([noise_px, -noise_px])
+    pixels[SolvePnPHeadPoseEstimator.LANDMARK_INDICES, :2] = selected
+    normalized = pixels.copy()
+    normalized[:, 0] /= width
+    normalized[:, 1] /= height
+    return FaceObservation(normalized, pixels, 0.95)
+
+
+def test_head_pose_uses_reprojection_quality_for_confidence() -> None:
+    estimator = SolvePnPHeadPoseEstimator()
+    clean = estimator.estimate(_synthetic_face(), (1280, 720))
+    noisy = estimator.estimate(_synthetic_face(30.0), (1280, 720))
+
+    assert clean.tz == pytest.approx(650.0, rel=0.02)
+    assert clean.confidence > 0.94
+    assert noisy.confidence < clean.confidence
+    expected_rotation, _ = cv2.Rodrigues(np.asarray([[0.04], [0.12], [-0.02]], dtype=np.float64))
+    expected_yaw, expected_pitch, expected_roll = rotation_matrix_to_euler_degrees(
+        expected_rotation
+    )
+    assert clean.yaw == pytest.approx(expected_yaw, abs=0.1)
+    assert clean.pitch == pytest.approx(expected_pitch, abs=0.1)
+    assert clean.roll == pytest.approx(expected_roll, abs=0.1)
+
+
+def test_non_rigid_chin_and_eye_contours_do_not_bias_metric_pose() -> None:
+    clean_face = _synthetic_face()
+    moved_pixels = clean_face.landmarks_pixels.copy()
+    rigid = set(SolvePnPHeadPoseEstimator.RIGID_POINT_POSITIONS.tolist())
+    non_rigid = [
+        landmark
+        for position, landmark in enumerate(SolvePnPHeadPoseEstimator.LANDMARK_INDICES)
+        if position not in rigid
+    ]
+    moved_pixels[non_rigid, :2] += np.asarray([18.0, 24.0])
+    moved_face = FaceObservation(
+        clean_face.landmarks_normalized,
+        moved_pixels,
+        clean_face.confidence,
+    )
+
+    clean = SolvePnPHeadPoseEstimator().estimate(clean_face, (1280, 720))
+    moved = SolvePnPHeadPoseEstimator().estimate(moved_face, (1280, 720))
+
+    np.testing.assert_allclose(moved.translation_vector, clean.translation_vector, atol=1e-5)
+    np.testing.assert_allclose(moved.rotation_vector, clean.rotation_vector, atol=1e-5)
+
+
+def test_head_pose_model_uses_mediapipe_camera_coordinate_convention() -> None:
+    np.testing.assert_allclose(
+        SolvePnPHeadPoseEstimator.MODEL_POINTS,
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, -93.88643, 29.94069],
+            [0.0, 82.76513, 32.11112],
+            [-44.45859, -37.90856, 43.02182],
+            [44.45859, -37.90856, 43.02182],
+            [-18.56432, -37.12110, 37.17700],
+            [18.56432, -37.12110, 37.17700],
+            [-77.43095, -34.91864, 94.80771],
+            [77.43095, -34.91864, 94.80771],
+            [-76.64182, -17.99997, 99.11471],
+            [76.64182, -17.99997, 99.11471],
+        ],
+        atol=1e-8,
+    )
+    # Chin is below the nose in both the model and image coordinate systems;
+    # positive model Z points away from the camera.
+    assert SolvePnPHeadPoseEstimator.MODEL_POINTS[2, 1] > 0.0
+    assert np.all(SolvePnPHeadPoseEstimator.MODEL_POINTS[1:, 2] > 0.0)
+
+
+def test_full_face_transformation_never_breaks_pnp_rotation_translation_pair() -> None:
+    face = _synthetic_face()
+    expected_vector = np.asarray([[-0.06], [0.045], [0.025]], dtype=np.float64)
+    expected_rotation, _ = cv2.Rodrigues(expected_vector)
+    axes = np.diag(np.asarray([1.0, -1.0, -1.0], dtype=np.float64))
+    transformation = np.eye(4, dtype=np.float64)
+    # Include a harmless uniform scale to verify polar decomposition.
+    transformation[:3, :3] = (axes @ expected_rotation @ axes) * 1.015
+    face = FaceObservation(
+        face.landmarks_normalized,
+        face.landmarks_pixels,
+        face.confidence,
+        transformation,
+    )
+
+    estimated = SolvePnPHeadPoseEstimator().estimate(face, (1280, 720))
+    pnp_rotation, _ = cv2.Rodrigues(np.asarray([[0.04], [0.12], [-0.02]], dtype=np.float64))
+    expected_yaw, expected_pitch, expected_roll = rotation_matrix_to_euler_degrees(pnp_rotation)
+
+    assert estimated.yaw == pytest.approx(expected_yaw, abs=0.05)
+    assert estimated.pitch == pytest.approx(expected_pitch, abs=0.05)
+    assert estimated.roll == pytest.approx(expected_roll, abs=0.05)
+    assert estimated.tz == pytest.approx(650.0, rel=0.02)
+    np.testing.assert_allclose(
+        rotation_from_facial_transformation(transformation), expected_rotation, atol=1e-8
+    )
+    recovered_rotation, _ = cv2.Rodrigues(estimated.rotation_vector)
+    np.testing.assert_allclose(recovered_rotation, pnp_rotation, atol=2e-3)
+
+
+def test_invalid_or_implausibly_disagreeing_face_transform_falls_back_to_pnp() -> None:
+    face = _synthetic_face()
+    invalid = np.eye(4, dtype=np.float64)
+    invalid[0, 0] = np.nan
+    assert rotation_from_facial_transformation(invalid) is None
+
+    opposite = np.eye(4, dtype=np.float64)
+    opposite[:3, :3], _ = cv2.Rodrigues(np.asarray([[0.0], [math.pi], [0.0]]))
+    face = FaceObservation(
+        face.landmarks_normalized,
+        face.landmarks_pixels,
+        face.confidence,
+        opposite,
+    )
+    estimated = SolvePnPHeadPoseEstimator().estimate(face, (1280, 720))
+    expected_rotation, _ = cv2.Rodrigues(np.asarray([[0.04], [0.12], [-0.02]]))
+    expected = rotation_matrix_to_euler_degrees(expected_rotation)
+    assert (estimated.yaw, estimated.pitch, estimated.roll) == pytest.approx(expected, abs=0.1)

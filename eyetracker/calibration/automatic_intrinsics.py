@@ -1,0 +1,448 @@
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+from numpy.typing import NDArray
+
+from eyetracker.camera.calibration import CameraIntrinsics
+from eyetracker.vision.head_pose import (
+    SolvePnPHeadPoseEstimator,
+    rotation_from_facial_transformation,
+)
+from eyetracker.vision.models import VisionResult
+
+
+def _rigid_model_points() -> NDArray[np.float64]:
+    return SolvePnPHeadPoseEstimator.MODEL_POINTS[SolvePnPHeadPoseEstimator.RIGID_POINT_POSITIONS]
+
+
+def _rigid_image_points(observation: IntrinsicsObservation) -> NDArray[np.float64]:
+    points = np.asarray(observation.landmark_points_px, dtype=np.float64)
+    if points.shape != (len(SolvePnPHeadPoseEstimator.MODEL_POINTS), 2):
+        raise ValueError("automatic intrinsics landmark evidence has an invalid shape")
+    return points[SolvePnPHeadPoseEstimator.RIGID_POINT_POSITIONS]
+
+
+@dataclass(frozen=True, slots=True)
+class IntrinsicsObservation:
+    landmark_points_px: NDArray[np.float64]
+    frame_size_px: tuple[int, int]
+    yaw_deg: float
+    pitch_deg: float
+    face_center_normalized: NDArray[np.float64]
+    facial_rotation_matrix: NDArray[np.float64] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AutomaticIntrinsicsEstimate:
+    intrinsics: CameraIntrinsics
+    observation_count: int
+    rejected_count: int
+    rms_px: float
+    p95_view_rms_px: float
+    split_focal_difference_relative: float
+    split_principal_point_difference_px: float
+    focal_uncertainty_relative: float
+    principal_point_uncertainty_px: float
+    face_center_coverage_normalized: NDArray[np.float64]
+    cross_holdout_p95_px: float
+    rotation_agreement_median_deg: float
+    rotation_agreement_p95_deg: float
+    yaw_coverage_deg: float
+    pitch_coverage_deg: float
+    confidence: float
+
+
+class AutomaticIntrinsicsSession:
+    """Collect a short multi-view rigid-face sequence before gaze calibration."""
+
+    def __init__(
+        self,
+        *,
+        settle_seconds: float = 0.6,
+        timeout_seconds: float = 18.0,
+        min_samples: int = 36,
+        minimum_interval_seconds: float = 0.06,
+    ) -> None:
+        self.settle_seconds = float(settle_seconds)
+        self.timeout_seconds = float(timeout_seconds)
+        self.min_samples = int(min_samples)
+        self.minimum_interval_seconds = float(minimum_interval_seconds)
+        self.observations: list[IntrinsicsObservation] = []
+        self.complete = False
+        self.timed_out = False
+        self.failure_reason = ""
+        self._started = time.monotonic()
+        self._last_timestamp = float("-inf")
+        self._last_sequence = -1
+
+    @property
+    def coverage_deg(self) -> tuple[float, float]:
+        if len(self.observations) < 2:
+            return 0.0, 0.0
+        poses = np.asarray(
+            [[item.yaw_deg, item.pitch_deg] for item in self.observations], dtype=np.float64
+        )
+        span = np.ptp(poses, axis=0)
+        return float(span[0]), float(span[1])
+
+    @property
+    def image_coverage(self) -> tuple[float, float]:
+        if len(self.observations) < 2:
+            return 0.0, 0.0
+        centers = np.asarray(
+            [item.face_center_normalized for item in self.observations], dtype=np.float64
+        )
+        span = np.ptp(centers, axis=0)
+        return float(span[0]), float(span[1])
+
+    @property
+    def progress(self) -> float:
+        yaw, pitch = self.coverage_deg
+        coverage_x, coverage_y = self.image_coverage
+        return min(
+            1.0,
+            len(self.observations) / self.min_samples,
+            yaw / 18.0,
+            pitch / 12.0,
+            coverage_x / 0.05,
+            coverage_y / 0.04,
+        )
+
+    def restart_settle(self, now: float | None = None) -> None:
+        self._started = time.monotonic() if now is None else float(now)
+
+    def update(self, result: VisionResult | None, now: float | None = None) -> None:
+        if self.complete or self.timed_out:
+            return
+        current = time.monotonic() if now is None else float(now)
+        elapsed = current - self._started
+        if elapsed < self.settle_seconds:
+            return
+        if elapsed >= self.timeout_seconds:
+            yaw, pitch = self.coverage_deg
+            coverage_x, coverage_y = self.image_coverage
+            self.timed_out = True
+            self.failure_reason = (
+                "automatic lens calibration lacked independent head views "
+                f"(samples {len(self.observations)}/{self.min_samples}, "
+                f"yaw {yaw:.1f}/18 deg, pitch {pitch:.1f}/12 deg, "
+                f"image X {coverage_x:.1%}/5%, Y {coverage_y:.1%}/4%)"
+            )
+            return
+        if (
+            result is None
+            or result.sequence <= self._last_sequence
+            or result.timestamp_unix - self._last_timestamp < self.minimum_interval_seconds
+        ):
+            return
+        self._last_sequence = result.sequence
+        if result.face is None or result.head_pose.confidence < 0.08:
+            return
+        indices = SolvePnPHeadPoseEstimator.LANDMARK_INDICES
+        if result.face.landmarks_pixels.shape[0] <= int(indices.max()):
+            return
+        height, width = result.source_bgr.shape[:2]
+        points = np.asarray(result.face.landmarks_pixels[indices, :2], dtype=np.float64)
+        if points.shape != (len(indices), 2) or not np.all(np.isfinite(points)):
+            return
+        center = np.mean(points, axis=0) / np.asarray([width, height], dtype=np.float64)
+        observation = IntrinsicsObservation(
+            points.copy(),
+            (int(width), int(height)),
+            float(result.head_pose.yaw),
+            float(result.head_pose.pitch),
+            center,
+            rotation_from_facial_transformation(result.face.transformation_matrix),
+        )
+        if self.observations:
+            previous = self.observations[-1]
+            pose_change = math.hypot(
+                observation.yaw_deg - previous.yaw_deg,
+                observation.pitch_deg - previous.pitch_deg,
+            )
+            center_change = float(
+                np.linalg.norm(observation.face_center_normalized - previous.face_center_normalized)
+            )
+            # Do not let dozens of near-identical frames manufacture confidence.
+            if pose_change < 0.35 and center_change < 0.003:
+                return
+        self.observations.append(observation)
+        self._last_timestamp = result.timestamp_unix
+        yaw, pitch = self.coverage_deg
+        self.complete = bool(
+            len(self.observations) >= self.min_samples
+            and yaw >= 18.0
+            and pitch >= 12.0
+            and self.image_coverage[0] >= 0.05
+            and self.image_coverage[1] >= 0.04
+        )
+
+    def feedback(self) -> str:
+        yaw, pitch = self.coverage_deg
+        coverage_x, coverage_y = self.image_coverage
+        return (
+            "Keep looking at the center and slowly trace a small circle with your head: "
+            f"views {len(self.observations)}/{self.min_samples}, "
+            f"yaw {yaw:.0f}/18 deg, pitch {pitch:.0f}/12 deg, "
+            f"image X {coverage_x:.0%}/5%, Y {coverage_y:.0%}/4%."
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _IntrinsicsFit:
+    matrix: NDArray[np.float64]
+    rms: float
+    per_view_errors: NDArray[np.float64]
+    focal_uncertainty_relative: float
+    principal_point_uncertainty_px: float
+
+
+def _fit_pinhole(
+    observations: list[IntrinsicsObservation], image_size: tuple[int, int]
+) -> _IntrinsicsFit:
+    width, height = image_size
+    object_points = [_rigid_model_points().astype(np.float32).copy() for _ in observations]
+    image_points = [_rigid_image_points(item).astype(np.float32) for item in observations]
+    focal = float(max(width, height))
+    initial = np.asarray(
+        [[focal, 0.0, width / 2.0], [0.0, focal, height / 2.0], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    flags = (
+        cv2.CALIB_USE_INTRINSIC_GUESS
+        | cv2.CALIB_FIX_K1
+        | cv2.CALIB_FIX_K2
+        | cv2.CALIB_FIX_K3
+        | cv2.CALIB_ZERO_TANGENT_DIST
+    )
+    try:
+        rms, matrix, _, _, _, intrinsic_std, _, per_view = cv2.calibrateCameraExtended(
+            object_points,
+            image_points,
+            image_size,
+            initial,
+            np.zeros(5, dtype=np.float64),
+            flags=flags,
+        )
+    except cv2.error as exc:
+        raise ValueError("automatic pinhole solve failed") from exc
+    per_view_errors = np.asarray(per_view, dtype=np.float64).reshape(-1)
+    standard = np.asarray(intrinsic_std, dtype=np.float64).reshape(-1)
+    focal_uncertainty = float(
+        max(
+            standard[0] / max(float(matrix[0, 0]), 1e-9),
+            standard[1] / max(float(matrix[1, 1]), 1e-9),
+        )
+    )
+    principal_uncertainty = float(math.hypot(standard[2], standard[3]))
+    return _IntrinsicsFit(
+        np.asarray(matrix, dtype=np.float64),
+        float(rms),
+        per_view_errors,
+        focal_uncertainty,
+        principal_uncertainty,
+    )
+
+
+def _rotation_distance_degrees(first: NDArray[np.float64], second: NDArray[np.float64]) -> float:
+    relative = first.T @ second
+    cosine = float(np.clip((np.trace(relative) - 1.0) * 0.5, -1.0, 1.0))
+    return math.degrees(math.acos(cosine))
+
+
+def _pose_diagnostics(
+    observations: list[IntrinsicsObservation], matrix: NDArray[np.float64]
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    reprojection_errors = []
+    rotation_errors = []
+    for item in observations:
+        model_points = _rigid_model_points()
+        image_points = _rigid_image_points(item)
+        rotation_guess = np.zeros((3, 1), dtype=np.float64)
+        translation_guess = np.asarray([[0.0], [0.0], [600.0]], dtype=np.float64)
+        try:
+            success, rotation, translation = cv2.solvePnP(
+                model_points,
+                image_points,
+                matrix,
+                np.zeros(5, dtype=np.float64),
+                rotation_guess,
+                translation_guess,
+                useExtrinsicGuess=True,
+                flags=cv2.SOLVEPNP_ITERATIVE,
+            )
+        except cv2.error:
+            continue
+        if not success or float(translation[2, 0]) <= 1.0:
+            continue
+        projected, _ = cv2.projectPoints(
+            model_points,
+            rotation,
+            translation,
+            matrix,
+            np.zeros(5, dtype=np.float64),
+        )
+        residuals = np.linalg.norm(projected.reshape(-1, 2) - image_points, axis=1)
+        reprojection_errors.append(float(np.sqrt(np.mean(residuals**2))))
+        if item.facial_rotation_matrix is not None:
+            pnp_rotation, _ = cv2.Rodrigues(rotation)
+            rotation_errors.append(
+                _rotation_distance_degrees(pnp_rotation, item.facial_rotation_matrix)
+            )
+    return (
+        np.asarray(reprojection_errors, dtype=np.float64),
+        np.asarray(rotation_errors, dtype=np.float64),
+    )
+
+
+def estimate_automatic_intrinsics(
+    observations: list[IntrinsicsObservation], camera_index: int
+) -> AutomaticIntrinsicsEstimate:
+    """Estimate observable pinhole intrinsics and reject unstable solutions.
+
+    Face-only motion does not reliably identify lens distortion because the
+    face usually occupies the central image. Distortion therefore remains
+    explicitly unobserved (zero in this pinhole model), never fitted to noise.
+    Wide-angle cameras still require a checkerboard/known-pattern profile.
+    """
+    if len(observations) < 24:
+        raise ValueError("automatic intrinsics need at least 24 independent face views")
+    sizes = {item.frame_size_px for item in observations}
+    if len(sizes) != 1:
+        raise ValueError("camera resolution changed during automatic intrinsics capture")
+    image_size = next(iter(sizes))
+    poses = np.asarray([[item.yaw_deg, item.pitch_deg] for item in observations])
+    coverage = np.ptp(poses, axis=0)
+    if coverage[0] < 16.0 or coverage[1] < 10.0:
+        raise ValueError(
+            "automatic intrinsics are under-observed: more yaw and pitch diversity is required"
+        )
+    center_coverage = np.ptp(
+        np.asarray([item.face_center_normalized for item in observations], dtype=np.float64),
+        axis=0,
+    )
+    if center_coverage[0] < 0.04 or center_coverage[1] < 0.03:
+        raise ValueError(
+            "automatic principal point is under-observed: move the whole head around the image, "
+            f"not only rotate it (coverage X {center_coverage[0]:.1%}/4%, "
+            f"Y {center_coverage[1]:.1%}/3%)"
+        )
+    initial_fit = _fit_pinhole(observations, image_size)
+    median = float(np.median(initial_fit.per_view_errors))
+    mad = float(np.median(np.abs(initial_fit.per_view_errors - median))) * 1.4826
+    limit = max(2.5, median + 3.5 * max(mad, 0.1))
+    kept = [
+        item
+        for item, error in zip(observations, initial_fit.per_view_errors, strict=True)
+        if float(error) <= limit
+    ]
+    if len(kept) < 20:
+        raise ValueError("too many rigid-face views failed the intrinsics reprojection check")
+    fit = _fit_pinhole(kept, image_size)
+    splits = [_fit_pinhole(kept[offset::2], image_size) for offset in (0, 1)]
+    cross_errors = np.concatenate(
+        (
+            _pose_diagnostics(kept[1::2], splits[0].matrix)[0],
+            _pose_diagnostics(kept[::2], splits[1].matrix)[0],
+        )
+    )
+    if len(cross_errors) < max(12, len(kept) // 2):
+        raise ValueError("automatic intrinsics failed held-out pose reconstruction")
+    cross_p95 = float(np.percentile(cross_errors, 95))
+    _, rotation_errors = _pose_diagnostics(kept, fit.matrix)
+    rotation_median = float(np.median(rotation_errors)) if len(rotation_errors) >= 12 else math.nan
+    rotation_p95 = (
+        float(np.percentile(rotation_errors, 95)) if len(rotation_errors) >= 12 else math.nan
+    )
+    focal_mean = float(np.mean([fit.matrix[0, 0], fit.matrix[1, 1]]))
+    split_focal = abs(
+        float(np.mean([splits[0].matrix[0, 0], splits[0].matrix[1, 1]]))
+        - float(np.mean([splits[1].matrix[0, 0], splits[1].matrix[1, 1]]))
+    ) / max(focal_mean, 1e-9)
+    split_principal = float(np.linalg.norm(splits[0].matrix[:2, 2] - splits[1].matrix[:2, 2]))
+    width, height = image_size
+    fx, fy = float(fit.matrix[0, 0]), float(fit.matrix[1, 1])
+    cx, cy = float(fit.matrix[0, 2]), float(fit.matrix[1, 2])
+    p95 = float(np.percentile(fit.per_view_errors, 95))
+    if not 0.45 * max(image_size) <= min(fx, fy) <= max(fx, fy) <= 3.0 * max(image_size):
+        raise ValueError("automatic intrinsics produced implausible focal lengths")
+    if not 0.7 <= fx / fy <= 1.3 or not (0.0 <= cx <= width and 0.0 <= cy <= height):
+        raise ValueError("automatic intrinsics produced implausible pixel geometry")
+    if fit.rms > 3.0 or p95 > 4.5:
+        raise ValueError(
+            f"automatic intrinsics reprojection is too large ({fit.rms:.2f}/{p95:.2f} px)"
+        )
+    if cross_p95 > max(4.5, p95 * 1.5):
+        raise ValueError(
+            "automatic intrinsics did not generalize to held-out face views "
+            f"(cross-view P95 {cross_p95:.2f} px)"
+        )
+    if split_focal > 0.12 or split_principal > 0.08 * math.hypot(width, height):
+        raise ValueError(
+            "automatic intrinsics were not repeatable across interleaved views "
+            f"(focal {split_focal:.1%}, principal {split_principal:.1f} px)"
+        )
+    if fit.focal_uncertainty_relative > 0.15:
+        raise ValueError(
+            "automatic focal length is weakly observable "
+            f"(uncertainty {fit.focal_uncertainty_relative:.1%})"
+        )
+    principal_limit = 0.06 * math.hypot(width, height)
+    if fit.principal_point_uncertainty_px > principal_limit:
+        raise ValueError(
+            "automatic principal point is weakly observable "
+            f"(uncertainty {fit.principal_point_uncertainty_px:.1f}/{principal_limit:.1f} px)"
+        )
+    if math.isfinite(rotation_p95) and (rotation_median > 25.0 or rotation_p95 > 45.0):
+        raise ValueError(
+            "automatic intrinsics disagree with the independent facial rotation "
+            f"({rotation_median:.1f}/{rotation_p95:.1f} deg)"
+        )
+    confidence = float(
+        np.clip(
+            math.exp(-fit.rms / 2.0)
+            * math.exp(-p95 / 3.0)
+            * math.exp(-split_focal / 0.08)
+            * math.exp(-split_principal / (0.06 * math.hypot(width, height)))
+            * math.exp(-fit.focal_uncertainty_relative / 0.10)
+            * math.exp(-fit.principal_point_uncertainty_px / max(principal_limit, 1e-9)),
+            0.0,
+            1.0,
+        )
+    )
+    intrinsics = CameraIntrinsics(
+        camera_index=int(camera_index),
+        calibration_width=int(width),
+        calibration_height=int(height),
+        matrix=fit.matrix,
+        distortion=np.zeros(5, dtype=np.float64),
+        rms_error=fit.rms,
+        image_count=len(kept),
+        per_view_errors=tuple(float(value) for value in fit.per_view_errors),
+        rejected_image_count=len(observations) - len(kept),
+        source="automatic-face-pinhole",
+        confidence=confidence,
+    )
+    return AutomaticIntrinsicsEstimate(
+        intrinsics,
+        len(kept),
+        len(observations) - len(kept),
+        fit.rms,
+        p95,
+        split_focal,
+        split_principal,
+        fit.focal_uncertainty_relative,
+        fit.principal_point_uncertainty_px,
+        center_coverage,
+        cross_p95,
+        rotation_median,
+        rotation_p95,
+        float(coverage[0]),
+        float(coverage[1]),
+        confidence,
+    )

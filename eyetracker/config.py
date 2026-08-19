@@ -1,0 +1,96 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def default_model_path() -> Path:
+    configured = os.getenv("OPENGAZE_FACE_LANDMARKER_MODEL")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return Path(__file__).resolve().parent.parent / "models" / "face_landmarker.task"
+
+
+def default_gaze_model_path() -> Path:
+    configured = os.getenv("OPENGAZE_GAZE_MODEL")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return Path(__file__).resolve().parent.parent / "models" / "eth_xgaze_resnet18.safetensors"
+
+
+@dataclass(frozen=True, slots=True)
+class CameraConfig:
+    index: int = 0
+    width: int = 1280
+    height: int = 720
+    fps: int = 60
+    max_probe_index: int = 8
+
+
+@dataclass(frozen=True, slots=True)
+class VisionConfig:
+    model_path: Path = field(default_factory=default_model_path)
+    min_face_detection_confidence: float = 0.55
+    min_face_presence_confidence: float = 0.55
+    min_tracking_confidence: float = 0.55
+    landmarker_input_max_width: int = 640
+    eye_crop_size: tuple[int, int] = (224, 224)
+    blur_reference_variance: float = 120.0
+    # Confidence is a quality score, not a binary visibility switch. Live
+    # webcam captures on the reference setup are consistently useful around
+    # 0.10-0.16; the former 0.15 gate therefore hid almost every valid point.
+    minimum_gaze_confidence: float = 0.05
+
+
+@dataclass(frozen=True, slots=True)
+class GazeConfig:
+    enabled: bool = True
+    backend: str = "eth-xgaze"
+    model_path: Path = field(default_factory=default_gaze_model_path)
+    device: str = "auto"
+    image_size: tuple[int, int] = (224, 224)
+    normalized_focal_length: float = 960.0
+    normalized_distance_mm: float = 600.0
+
+
+@dataclass(frozen=True, slots=True)
+class ScreenConfig:
+    pixel_width: int = 1920
+    pixel_height: int = 1080
+    physical_width_mm: float = 531.0
+    physical_height_mm: float = 299.0
+    camera_placement: str = "bottom-center"
+    camera_gap_mm: float = 12.0
+    camera_offset_x_mm: float = 0.0
+    camera_offset_y_mm: float = 161.5
+    camera_offset_z_mm: float = 0.0
+    monitor_yaw_deg: float = 0.0
+    monitor_pitch_deg: float = 0.0
+    monitor_roll_deg: float = 0.0
+    camera_yaw_deg: float = 0.0
+    camera_pitch_deg: float = 0.0
+    camera_roll_deg: float = 0.0
+    overlay_mode: str = "dot"
+    min_overlay_confidence: float = 0.05
+
+
+@dataclass(frozen=True, slots=True)
+class FilteringConfig:
+    enabled: bool = True
+    backend: str = "one-euro"
+    min_cutoff: float = 1.2
+    # One Euro operates in physical millimeters, not display pixels.
+    beta: float = 0.012
+    derivative_cutoff: float = 1.0
+    process_noise: float = 900.0
+    measurement_noise: float = 225.0
+
+
+@dataclass(frozen=True, slots=True)
+class AppConfig:
+    camera: CameraConfig = field(default_factory=CameraConfig)
+    vision: VisionConfig = field(default_factory=VisionConfig)
+    gaze: GazeConfig = field(default_factory=GazeConfig)
+    screen: ScreenConfig = field(default_factory=ScreenConfig)
+    filtering: FilteringConfig = field(default_factory=FilteringConfig)

@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opengaze-desktop"
+version = "0.1.0"
+description = "Low-latency, local-first desktop eye-tracking research application"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "OpenGaze contributors" }]
+dependencies = [
+  # 0.10.35 no longer publishes a stable Windows x86-64 wheel. 0.10.33 is
+  # the newest stable AMD64 wheel with correct platform metadata.
+  "mediapipe==0.10.33; sys_platform == 'win32' and platform_machine == 'AMD64'",
+  "mediapipe>=0.10.35,<0.11; sys_platform != 'win32' or platform_machine != 'AMD64'",
+  "numpy>=1.26,<3",
+  "opencv-contrib-python>=4.10,<5; sys_platform == 'win32' and platform_machine == 'AMD64'",
+  "opencv-python>=4.10,<5; sys_platform != 'win32' or platform_machine != 'AMD64'",
+  "pygrabber==0.2; sys_platform == 'win32'",
+  "onnx>=1.18,<2",
+  # QtCore/QtGui/QtWidgets live in Essentials; the 160+ MiB Addons wheel is
+  # unnecessary for this diagnostic application.
+  "PySide6-Essentials>=6.8,<7",
+  "safetensors>=0.5,<1",
+  "timm>=1.0.15,<2",
+  "torch>=2.7,<3",
+  "typing-extensions>=4.12,<5; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+cpu = ["onnxruntime>=1.23,<2"]
+directml = ["onnxruntime-directml>=1.23,<2"]
+dev = [
+  "pytest>=8.3,<9",
+  "pytest-cov>=6,<7",
+  "ruff>=0.11,<1",
+]
+
+[project.gui-scripts]
+opengaze = "eyetracker.main:main"
+
+[tool.setuptools.packages.find]
+include = ["eyetracker*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.coverage
+build/
+dist/
+*.egg-info/
+models/*.task
+models/*.safetensors
+models/*.onnx
+recordings/
+datasets/
+.codex-tmp/
