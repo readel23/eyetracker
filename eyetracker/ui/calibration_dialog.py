@@ -660,6 +660,16 @@ class CalibrationDialog(QDialog):
         elif self._mode == "pose" and self.pose_benchmark is not None:
             self.pose_benchmark.restart_settle(now)
 
+    def _personal_face_scale_known(self) -> bool:
+        """Whether a direct geometric face-scale measurement is already active.
+
+        See camera_extrinsics.py:estimate_camera_extrinsics's
+        personal_face_scale_known parameter: when this is true, that solver
+        skips its own, strictly worse, gaze-residual-based scale refit.
+        """
+        intrinsics = self.tracker.pipeline.camera_intrinsics()
+        return intrinsics is not None and intrinsics.face_scale != 1.0
+
     def _finish_automatic_intrinsics(self) -> None:
         assert self.intrinsics_session is not None
         try:
@@ -760,6 +770,7 @@ class CalibrationDialog(QDialog):
                     self.monitor,
                     camera_anchor_mm=None,
                     screen_anchor_samples=self.foundation_screen.samples,
+                    personal_face_scale_known=self._personal_face_scale_known(),
                 )
             except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
                 self.geometry_error = str(exc)
@@ -919,6 +930,7 @@ class CalibrationDialog(QDialog):
                 self.monitor,
                 camera_anchor_mm=self.physical_camera_anchor_mm,
                 screen_anchor_samples=screen_samples,
+                personal_face_scale_known=self._personal_face_scale_known(),
             )
         except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
             self.geometry_error = str(exc)
@@ -1071,6 +1083,7 @@ class CalibrationDialog(QDialog):
                 self.monitor,
                 camera_anchor_mm=self.physical_camera_anchor_mm,
                 screen_anchor_samples=self.foundation_screen.samples,
+                personal_face_scale_known=self._personal_face_scale_known(),
             )
             estimate = self._with_optics_provenance(estimate)
         except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:

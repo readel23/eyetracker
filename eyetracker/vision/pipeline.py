@@ -245,6 +245,10 @@ class VisionPipeline:
             self.temporal_filter.reset()
             self._last_filter_update = None
 
+    def camera_intrinsics(self) -> CameraIntrinsics | None:
+        with self._calibration_lock:
+            return getattr(self.head_pose_estimator, "intrinsics", None)
+
     def set_camera_intrinsics(self, intrinsics: CameraIntrinsics) -> None:
         """Atomically publish one optical model to pose and gaze normalization.
 

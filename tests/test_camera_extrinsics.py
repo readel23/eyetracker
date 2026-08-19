@@ -355,6 +355,36 @@ def test_guided_translation_axes_decouple_camera_pitch_from_eye_height() -> None
         personal_scale, abs=0.03
     )
 
+    # personal_face_scale_known=True: a direct geometric measurement (the
+    # iris-anchored automatic_intrinsics.personal_face_scale, applied to every
+    # gaze_origin upstream via CameraIntrinsics.face_scale before these
+    # samples were ever produced) is already active, so this solver must not
+    # attempt its own, noisier, gaze-residual-based rediscovery of the same
+    # 1.35x factor -- even though the same evidence that made it observable
+    # two calls above (five screen anchors + guided parallax) is still
+    # present here. It should instead trust the already-scaled origins and
+    # leave scale at 1.0, both in the free-XYZ and measured-mount branches.
+    scale_already_known = estimate_camera_extrinsics(
+        scaled_samples,
+        scaled_lens_frames,
+        scaled_center_frames,
+        monitor,
+        screen_anchor_samples=scaled_screen_anchors,
+        personal_face_scale_known=True,
+    )
+    assert scale_already_known.monitor.camera_origin_scale == 1.0
+
+    measured_mount_scale_already_known = estimate_camera_extrinsics(
+        scaled_samples,
+        scaled_lens_frames,
+        scaled_center_frames,
+        monitor,
+        camera_anchor_mm=true_translation,
+        screen_anchor_samples=scaled_screen_anchors,
+        personal_face_scale_known=True,
+    )
+    assert measured_mount_scale_already_known.monitor.camera_origin_scale == 1.0
+
     foundation_only = estimate_camera_extrinsics(
         (),
         lens_frames,

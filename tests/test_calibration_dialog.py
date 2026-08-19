@@ -26,6 +26,7 @@ class _FakePipeline:
     def __init__(self, model: object) -> None:
         self.model = model
         self.ray_model = None
+        self.intrinsics = None
 
     def calibration_model(self) -> object:
         return self.model
@@ -42,6 +43,9 @@ class _FakePipeline:
 
     def set_ray_corrector(self, model: object) -> None:
         self.ray_model = model
+
+    def camera_intrinsics(self) -> object:
+        return self.intrinsics
 
     def set_camera_intrinsics(self, intrinsics: object) -> None:
         self.intrinsics = intrinsics

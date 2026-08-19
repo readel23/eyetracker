@@ -1400,6 +1400,13 @@ def evaluate_recorded_run(path: Path, *, refit_current: bool = True) -> dict[str
                             and extrinsics_metadata.get("position_source")
                             == "measured-monitor-mount"
                         )
+                        recorded_intrinsics = (
+                            context.get("camera_intrinsics") if isinstance(context, dict) else None
+                        )
+                        personal_face_scale_known = bool(
+                            isinstance(recorded_intrinsics, dict)
+                            and float(recorded_intrinsics.get("face_scale", 1.0)) != 1.0
+                        )
                         estimate = estimate_camera_extrinsics(
                             training_samples,
                             lens_frames,
@@ -1407,6 +1414,7 @@ def evaluate_recorded_run(path: Path, *, refit_current: bool = True) -> dict[str
                             monitor,
                             camera_anchor_mm=(monitor.camera_offset_mm if measured_mount else None),
                             screen_anchor_samples=screen_anchor_samples,
+                            personal_face_scale_known=personal_face_scale_known,
                         )
                     except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
                         current_extrinsics = {"accepted": False, "reason": str(exc)}

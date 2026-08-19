@@ -755,6 +755,7 @@ def estimate_camera_extrinsics(
     *,
     camera_anchor_mm: NDArray[np.float64] | None = None,
     screen_anchor_samples: Sequence[CalibrationSample] = (),
+    personal_face_scale_known: bool = False,
 ) -> CameraExtrinsicsEstimate:
     """Estimate camera→monitor geometry using targets and measured parallax.
 
@@ -766,6 +767,23 @@ def estimate_camera_extrinsics(
     observable; it is estimated jointly with translation and checked on both
     interleaved splits. Legacy unlabelled data keeps the older joint target-ray
     solver for replay compatibility.
+
+    ``personal_face_scale_known`` should be set when a direct geometric
+    measurement of this user's face scale (calibration.automatic_intrinsics
+    .personal_face_scale, an iris-anchored ratio, applied to every
+    ``sample.gaze_origin`` already via CameraIntrinsics.face_scale in
+    head_pose.py before these samples were ever collected) is already active.
+    When it is, the scale fit below is skipped even if the five-anchor/guided
+    evidence that would otherwise make it observable is present: refitting an
+    *additional* multiplicative scale from noisy neural gaze-ray residuals is
+    not just redundant but actively worse than trusting an already-correct
+    geometric measurement, confirmed directly on a real user session
+    (docs/RESEARCH_LOG.md): RAW eye-origin distance 698mm (from the geometric
+    fix, 0.4% from a 695mm tape measurement) was degraded by this fit to
+    672mm. This mechanism remains exactly as before for a user/session where
+    personal_face_scale could not be determined (e.g. too little iris
+    evidence) -- it is the only way to resolve scale in that case, not
+    something to remove outright.
     """
     guided = any(sample.geometry_motion_step for sample in samples)
     screen_anchor_count = 0
@@ -819,8 +837,11 @@ def estimate_camera_extrinsics(
     # Metric scale is identifiable only when both constraints are present:
     # (1) labelled translations provide eye-origin parallax and (2) the five
     # known monitor targets provide a physical angular extent.  Neither set
-    # alone carries enough independent metric information.
-    fit_personal_scale = bool(guided and screen_anchor_count)
+    # alone carries enough independent metric information. But when the scale
+    # is already known directly and geometrically (personal_face_scale_known),
+    # this gaze-residual-based fit is redundant and strictly worse -- see the
+    # docstring above.
+    fit_personal_scale = bool(guided and screen_anchor_count) and not personal_face_scale_known
     if guided or screen_anchor_count:
         measured_rotation = _screen_facing_head_rotation(center_frames)
         if guided:
@@ -847,7 +868,7 @@ def estimate_camera_extrinsics(
                 lens_frames,
                 measured_rotation,
                 np.asarray(camera_anchor_mm, dtype=np.float64),
-                fit_scale=bool(screen_anchor_count),
+                fit_scale=bool(screen_anchor_count) and not personal_face_scale_known,
             )
         )
     else:
@@ -875,7 +896,7 @@ def estimate_camera_extrinsics(
                     lens_frames,
                     split_rotation,
                     np.asarray(camera_anchor_mm, dtype=np.float64),
-                    fit_scale=bool(screen_anchor_count),
+                    fit_scale=bool(screen_anchor_count) and not personal_face_scale_known,
                 )
             )
         else:

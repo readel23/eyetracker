@@ -1212,3 +1212,105 @@ only the first half of the fix could be counterfactually checked). A fresh live
 calibration + a tape-measured distance check would close that gap and is the natural
 next live-user step, not urgent to request immediately given the strong partial
 result above.
+
+## 2026-08-19 (continued 10) — live validation surfaced a second, now-redundant scale-fitting mechanism
+
+User ran a fresh live calibration with the 11-point intrinsics fix active (the
+`face_scale`-into-live-tracking fix from the previous entry was not yet active for
+this specific session -- see below) and reported: tape-measured true distance
+**695mm**; the app's own reported "camera-eye distance RAW/metric" was **698/672mm**.
+
+RAW (698mm) is a 0.4% match to the tape measurement -- an excellent, direct
+confirmation of the geometry fixes so far. But **metric** (672mm, what the app
+actually uses) is *worse*, not better, than RAW: a separate, later stage degraded an
+already-near-perfect measurement.
+
+### Root cause: a second, independent, noisier scale estimator
+
+The "metric" figure comes from `monitor.camera_origin_scale` (visible in the 3D scene
+as "personal metric scale 0.963"), computed inside
+`calibration/camera_extrinsics.py`'s `_fit_fixed_mount_translation` /
+`_fit_metric_translation`. This is architecturally a *second* mechanism computing
+conceptually the same quantity `personal_face_scale` computes (this user's face/eye
+scale relative to the canonical model) -- but by an entirely different, much noisier
+route: instead of a direct geometric ratio (iris diameter vs. eye-corner separation,
+no neural network involved), it statistically fits a multiplicative `scale` jointly
+with a 3x3 gaze-bias rotation, from where *neural gaze ray directions* intersect five
+known physical screen-anchor targets, iterated with IRLS re-weighting
+(`camera_extrinsics.py:692-738`). This is exactly the kind of signal characterized as
+temporally-correlated and comparable in magnitude to the very error being measured in
+Findings 2/8/9 -- a fundamentally less reliable source for a quantity that is now
+directly, geometrically measurable.
+
+This was not a bug when it was written: before `personal_face_scale` existed, this
+gaze-residual fit (docstring: "with five physical screen targets, metric face scale
+is independently observable and is fitted too; without them it remains one rather
+than being invented from a single centre direction") was the *only* way to resolve
+the scale ambiguity at all. It has become redundant, and on this real measurement,
+actively harmful, now that a direct geometric measurement exists and runs first.
+
+### Fix: skip the redundant refit when the scale is already known geometrically
+
+Added `personal_face_scale_known: bool = False` to `estimate_camera_extrinsics`, and
+`fit_scale` is now `and not personal_face_scale_known` at both call sites that
+previously fit it unconditionally when the five-anchor/guided evidence was present
+(`camera_extrinsics.py`, the free-XYZ and measured-mount branches alike). This does
+**not** remove the mechanism -- it remains exactly as before for a session where
+`personal_face_scale` could not be geometrically determined (too little iris
+evidence), which is still the only way to resolve scale in that case.
+
+Wiring: added `VisionPipeline.camera_intrinsics()` (a small read-accessor mirroring
+the existing `calibration_model()` pattern, reading `head_pose_estimator.intrinsics`
+under the same lock `set_camera_intrinsics` writes through) and
+`CalibrationDialog._personal_face_scale_known()` (`intrinsics.face_scale != 1.0`),
+threaded into all three live call sites of `estimate_camera_extrinsics` in
+`calibration_dialog.py` and the offline replay call site in
+`evaluation/regression.py` (reading the recorded session's own
+`context["camera_intrinsics"]["face_scale"]`, so replay of a session that had a
+personalized scale active correctly suppresses the redundant refit too, while a
+pre-this-fix session's replay correctly does not, since it never had one).
+
+### Why this specific session's screenshot still shows the old behaviour
+
+Checked the exact recorded bundle this session produced
+(`calibration-20260819-160222-880761.npz`): its `context["camera_intrinsics"]` has
+`face_scale: None` (the field did not exist on `CameraIntrinsics` yet when this
+particular live session ran, mid-way through today's fixes -- it has the 11-point
+intrinsics fix, fx/fy=1680.6/1614.9, but not yet the face_scale-in-live-tracking
+commit). So `personal_face_scale_known` correctly evaluates to `False` on replay, and
+this session's own numbers do not change -- consistent with the honest,
+don't-rewrite-history replay behaviour already established in the previous entry.
+This session's own `current_extrinsics_replay` is separately unavailable for an
+unrelated reason (insufficient recorded eye-origin parallax coverage for that replay
+path specifically -- a data-availability gap in what this replay path requires, not
+a symptom of today's fix), so a full end-to-end real-data confirmation of this exact
+fix was not obtainable from this bundle either way.
+
+### Validation: synthetic, not this session
+
+Extended the existing `test_guided_translation_axes_decouple_camera_pitch_from_eye_height`
+fixture (already exercises a synthetic personal_scale=1.35 mismatch, deliberately
+scaling origins) with two new assertions: `estimate_camera_extrinsics(...,
+personal_face_scale_known=True)` on the exact same scaled data that the existing
+assertions confirm *does* correctly recover scale=1.35 when
+`personal_face_scale_known=False` (or omitted) -- with the flag set, both the
+free-XYZ and measured-mount branches now leave `camera_origin_scale == 1.0` instead,
+confirming the gate suppresses the refit precisely and does not disturb the
+already-tested unflagged behaviour. `tests/test_calibration_dialog.py`'s
+`_FakePipeline` fixture needed a `camera_intrinsics()` method added (it previously
+only had the write side, `set_camera_intrinsics`) to keep 5 dialog tests that
+exercise `_finish_automatic_extrinsics` from erroring on the new read call.
+
+338 tests (unchanged count from the previous entry -- these were additions to
+existing test functions, not new ones) and ruff pass.
+
+### Next
+
+A session recorded with every fix in this log active simultaneously (11-point
+intrinsics, live face_scale in head_pose.py/ethxgaze.py, and this redundant-refit
+suppression) has not yet been observed. Given RAW already matched tape-measurement
+to 0.4% on real data, and "metric" is now expected to just reproduce RAW rather than
+degrade it, the natural prediction is that a fresh calibration's reported distance
+should now land very close to RAW's already-excellent number -- worth one more live
+check to confirm, not urgent given how directly this follows from evidence already in
+hand.
