@@ -401,3 +401,55 @@ the run-store schema, so it is being scoped and implemented carefully rather tha
 rushed. Bigger architectural items (Finding 4 fix, duplicate pose-correction
 collapse, eye-anchor personalization) follow after that, each as its own
 benchmark-gated change.
+
+## 2026-08-19 (continued 2) — geometry-path mislabeling fixed; Finding 4 vs Findings 2/3 disentangled
+
+Turned out the load-bearing instrumentation gap was smaller than it first looked:
+`MonitorGeometry.camera_geometry_source` (and matching confidence/residual/
+observation-count fields) already existed and was already being written
+unconditionally into every saved calibration-run bundle's metadata
+(`run_store.py:270-271`, key `metadata["camera_extrinsics"]["source"]`) — the actual
+bug was that `auto_geometry.py`'s Path-B `replace()` call (the exact code cited in
+Finding 4) never set these four fields on its accepted candidate, so they silently
+carried over whatever the *input* monitor already had. This is worse than "no
+label": a Path-B geometry could be persisted carrying a stale or Path-A-looking
+label. Fixed by giving Path B its own explicit, honest label
+(`"automatic-xyz-only"`), with real (not inherited) residual/observation-count, and
+confidence deliberately set to `0.0` rather than borrowing a number that would imply
+a calibrated confidence this path does not compute. The 3D scene UI
+(`ui/geometry_scene.py`) previously described this source with the same text used
+for the rotation-observing automatic paths ("manual XYZ/rotation are not used",
+implying rotation *is* handled) — it now gets its own branch stating plainly that
+camera tilt is not observed by this candidate. Also added `evaluate_recorded_run`
+output field `recorded_camera_geometry` (reads the always-available as-recorded
+metadata directly, unlike `current_extrinsics_replay` which requires a successful
+fresh in-memory refit) and a `recorded_camera_geometry_source_counts` summary in
+`build_report`'s coverage block. New/updated tests in `test_auto_geometry.py`,
+`test_geometry_scene.py`, `test_regression_evaluation.py`; full suite (323 tests)
+and ruff pass.
+
+With this fix in place, immediately checked which path had actually produced the
+session behind Findings 1-3:
+
+```
+recorded_camera_geometry = {
+  'source': 'automatic-screen-facing-head-pose',
+  'observation_basis': ['guided-opposite-translations', 'screen-facing-head-pose',
+                         'guided-center-rays', 'lens-fixation', 'eye-origin-parallax'],
+  'confidence': 0.349, 'residual_mm': 10.76, 'observation_count': 68,
+}
+```
+
+**That session used Path A (the rotation-observing solver), not Path B.** This
+matters for not overclaiming: Finding 4 (the Path A/B mislabeling and Path B's
+missing rotation DOF) is a real, now-fixed defect, but it is **not** what produced
+the ~32-73px errors and 32-66px jitter measured in Findings 1-3 — those are
+governed by Findings 2/3 (RAW appearance-model angular noise and its 1.35-1.46x
+amplification through `PersonalGazeRayCorrector`), which remain the primary,
+confirmed driver for this specific real session. Note `confidence: 0.35` is itself
+fairly low even for the correct-DOF path — worth keeping in view, but a separate
+question from Finding 4's rotation-omission mechanism. Going forward, every newly
+recorded calibration run can be attributed to its actual geometry path via
+`report["recorded_camera_geometry"]["source"]`, so Finding 4's real-world
+contribution (once a session actually falls back to Path B) is now directly
+measurable rather than only architecturally implied.
