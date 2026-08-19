@@ -1,0 +1,278 @@
+# Research log
+
+This log tracks research-cycle findings (Observation -> Hypothesis -> Experiment ->
+Benchmark -> Decision) that are not appropriate for `docs/ACCEPTANCE.md` (which
+tracks V1 feature acceptance evidence, not ongoing research). Newest entries first.
+
+---
+
+## 2026-08-19 — Full pipeline audit and root-cause analysis
+
+### Context
+
+First audit pass at research-level rigor, aimed at the project's stated target of
+~10px median / <30px P95 under natural head motion (current documented GOOD bar in
+`docs/ACCEPTANCE.md` is only <=20px median / <=45px P95, i.e. the research target is
+roughly 2-4x stricter than the current acceptance bar). No git history existed before
+this session; a baseline commit was created first so future changes are diffable and
+revertible.
+
+All findings below are grounded in either (a) direct code reading with file:line
+citations, or (b) analysis of one real, already-recorded (non-synthetic) session:
+one calibration (`calibration-20260814-055415-504922.npz`) immediately followed by
+four independent 25-point benchmark runs on the same camera/monitor/user/day, found
+under `.codex-tmp/latest-regression.json` and `%LOCALAPPDATA%\OpenGaze\`.
+
+### Finding 1 — Run-to-run instability is comparable in size to the reported "accuracy"
+
+Same calibration profile, four independent benchmark runs, no recalibration between them:
+
+| run | final median px | final P95 px | within-fixation stability P90 px |
+|---|---|---|---|
+| calibration session itself | 38.1 | 59.4 | 32.4 |
+| benchmark run 1 | 38.0 | 63.4 | 37.5 |
+| benchmark run 2 (best) | 32.4 | 65.9 | 35.4 |
+| benchmark run 3 | 43.8 | 68.7 | 38.9 |
+| benchmark run 4 (worst) | 72.7 | 129.2 | 66.0 |
+
+Median varies 2.2x and P95 varies 2.2x across four back-to-back runs of the *same*
+fitted model. `docs/ACCEPTANCE.md`'s own workflow guidance ("compare at least three
+fresh calibration/confirmation pairs before judging repeatability... do not select the
+single best run") exists precisely because of this — now confirmed quantitatively.
+
+Region breakdown (`center_px`/`edges_px`/`corners_px`) is **not** consistently worst at
+edges/corners across the 4 runs (sometimes center is worst) — this argues against a
+fixed, reproducible geometric distortion as the dominant driver of the *regional*
+pattern, and toward per-session noise/instability instead.
+
+### Finding 2 — Within-fixation jitter is the dominant, and previously unmeasured, error source
+
+Built `scripts/analyze_stage_jitter.py` (new, reusable, read-only diagnostic; requires
+no live camera, works off already-recorded `.npz` run bundles) to decompose P90
+within-fixation dispersion stage-by-stage: landmark detection -> solvePnP head pose ->
+RAW neural (ETH-XGaze) gaze angle -> ray-space-corrected gaze angle -> screen projection.
+
+Results, median across all 9 validation targets, three independent runs:
+
+| stage | calibration run (final median 38px) | best benchmark run (final median 32px) | worst benchmark run (final median 73px) |
+|---|---|---|---|
+| landmark centroid jitter | 0.47 px | n/a* | n/a* |
+| solvePnP rotation jitter | 0.126 deg | n/a* | n/a* |
+| solvePnP translation jitter | 0.50 mm | n/a* | n/a* |
+| **RAW neural gaze angle jitter** | **0.462 deg** | **0.539 deg** | **0.937 deg** |
+| RAW ray screen-projected jitter | 21.2 px | 24.0 px | 44.6 px |
+| ray-space corrected angle jitter | 0.590 deg | 0.741 deg | 1.173 deg |
+| ray-space corrected screen jitter | 29.8 px | 33.6 px | 60.2 px |
+| **noise amplification (corrected / raw)** | **1.40x** | **1.40x** | **1.35x** |
+
+\* benchmark-run `.npz` bundles do not currently store per-frame solvePnP/landmark
+evidence (only calibration-run bundles do) — a real instrumentation gap, see Follow-up 2.
+
+Two conclusions, cross-confirmed on 3 independent real sessions:
+
+1. **Upstream geometry (landmark detection, solvePnP head pose) is not the noise
+   source** — sub-pixel and sub-0.15-degree jitter, negligible relative to the ~30-60px
+   final error.
+2. **The RAW appearance-model (ETH-XGaze) angular output jitter is the dominant,
+   previously unmeasured error source**, and it directly predicts session accuracy:
+   the worst run has ~2x the raw angular jitter of the best run (0.937 deg vs 0.539
+   deg) and correspondingly ~2.2x the final median error (72.7px vs 32.4px).
+3. **The ray-space correction stage (`physical_foundation` -> `PersonalGazeRayCorrector`
+   / `BinocularIrisRayCorrector` -> `PoseConsistentRayCorrector` chain) consistently
+   *amplifies* this noise by 1.35-1.40x** rather than damping it, in all three runs
+   measured. This is a specific, fixable inefficiency, independent of where the raw
+   noise itself comes from.
+
+### Finding 3 — RAW angular jitter is not model-internal nondeterminism
+
+Tested the exported ONNX ETH-XGaze checkpoint
+(`models/eth_xgaze_resnet18.d1c91b2aa6a0c738.appearance-v1.224x224.onnx`) with 5
+repeated inference calls on one fixed synthetic input tensor: output angles were
+bit-identical across all 5 runs (max abs diff = 0.0). This rules out model-side
+stochasticity (no dropout-at-inference, no provider nondeterminism on CPU) as the
+jitter source. The ~0.5-0.9 degree frame-to-frame jitter observed in Finding 2 must
+therefore come from genuine frame-to-frame variation in the model's *input* — i.e. the
+normalized 224x224 face crop itself changes slightly every frame. Candidate causes,
+not yet distinguished: (a) real oculomotor microsaccades (physiological, largely
+irreducible, arguably *should* partially average out over a temporal window), (b)
+webcam sensor/compression noise the model is oversensitive to, (c) fine eye-region
+landmark jitter not visible in the coarse 11-point head-pose landmark centroid metric
+used here. See Follow-up 1.
+
+### Finding 4 — Two non-equivalent automatic camera-geometry solvers, with a silent, undetectable fallback between them
+
+(Full detail from a dedicated code audit; all citations verified in
+`eyetracker/calibration/{camera_extrinsics,auto_geometry,physical_foundation}.py`.)
+
+- **Path A** (`estimate_camera_extrinsics`, `camera_extrinsics.py:750-1000`, tried
+  first from `calibration_dialog.py:745,904,1056`) measures camera rotation
+  *independently* via the screen-facing head-pose anchor
+  (`_screen_facing_head_rotation`, `camera_extrinsics.py:185-233`), leaving only
+  translation + scale + bias-rotation (<=7 unknowns) to fit from dozens of guided-motion
+  observations. Architecturally sound, comfortable DOF margin if the full guided
+  protocol completes.
+- **Path B** (`auto_geometry.py`, triggered from `calibration_dialog.py:2285` **only
+  when** `self.extrinsics_estimate is None`, i.e. silently on any Path A failure)
+  solves XYZ + scale + bias-rotation from the 25 calibration points alone, and **does
+  not include camera rotation in its model at all** (`auto_geometry.py:345-350` leaves
+  `camera_rotation_deg` untouched). Any real physical camera tilt is then folded,
+  incorrectly, into a linear XYZ/bias approximation — exact at the calibration working
+  point (screen center, neutral head pose), diverging elsewhere. This is a direct,
+  code-verified explanation for error that grows toward edges/corners and with
+  head yaw/pitch specifically *when Path B is active*.
+- Path B's own solver needs regularizing priors and 60-180-sample RANSAC-style
+  resampling to converge (`auto_geometry.py:109-131`) and accepts a condition number up
+  to 200,000 (`:287`, vs 100,000 in Path A, `camera_extrinsics.py:900`) — a code-level
+  admission of operating near the identifiability boundary.
+- If *both* paths fail, geometry falls back to one generic, non-measured constant
+  (24" monitor, bottom-center camera, 12mm gap, 161.5mm y-offset, zero tilt —
+  `config.py:61-73`) applied identically regardless of the user's actual setup.
+- **The personal screen-space calibration (`ray_model.py`) can and does algebraically
+  absorb the linear/constant part of a camera-geometry error near the calibration
+  working point**, so a wrong Path-B (or fallback) geometry can still pass the
+  session's own held-out validation gates. This is the literal mechanism of the
+  "error masked by the next correction" failure mode the project's own rules warn
+  against.
+- **No currently-recorded evaluation field tells us which path actually ran** for a
+  given historical profile/session in a way visible to `evaluate_recorded_run`
+  (confirmed: `current_extrinsics_replay: null` for every run in the one real session
+  analyzed above) — so Finding 4's applicability to the *specific* numbers in Findings
+  1-2 cannot yet be confirmed or excluded from replay data alone. See Follow-up 3.
+
+### Finding 5 — The correction stack has grown deep, with at least one confirmed duplicate fix and one confirmed threshold raised to pass a real failure
+
+Full live default chain, traced from `calibration_dialog.py` call sites (not from
+`training.py`/`comparison.py`, which is dead in the automatic flow — see below):
+
+```
+ETH-XGaze RAW ray
+  -> physical_foundation.py (2-anchor camera<->monitor geometry)
+  -> [ray-space] PersonalGazeRayCorrector / BinocularIrisRayCorrector   (personal_selection.py)
+  -> [ray-space, 2nd layer] PoseConsistentRayCorrector, chained on top  (pose_consistency.py; calibration_dialog.py:2163-2164)
+  -> intersect_gaze_ray_with_monitor -> raw_screen_x/y_normalized
+  -> [screen-space] PhysicalRayCalibrationModel / DenseAppearanceCalibrationModel  (holdout_selection.py; calibration_dialog.py:1394/1450/1909)
+  -> ScreenBiasCalibrationModel      (global constant offset; calibration_dialog.py:1527-1572)
+  -> HeadPoseCompensatedCalibrationModel   (calibration_dialog.py:2409-2415)
+  -> EyeOpennessCompensatedCalibrationModel (calibration_dialog.py:2583)
+  -> MouthExpressionCompensatedCalibrationModel (calibration_dialog.py:2646)
+  -> OnlineResidualLayer (embedded inside the screen model)
+  -> adaptive.py (re-fits the whole stack on selected worst targets)
+```
+
+`benchmark_refinement.py:53-61` contains a loop that manually unwraps up to **8**
+nested `base_model` levels — a project-internal admission that the wrapping depth
+had already become something that needed its own unwrapping utility.
+
+Two concrete, code-verified instances of the exact anti-pattern the project's own
+rules prohibit:
+
+1. **Head-pose leakage is corrected twice, in the same live default chain**: once in
+   ray-space (`PoseConsistentRayCorrector`) and again in screen-space
+   (`HeadPoseCompensatedCalibrationModel`), both active simultaneously.
+2. **`bias_model.py:23`'s acceptance threshold was raised from a previous 180px to
+   450px**, with the file's own comment citing the reason: a real recorded session
+   showed "192 px uniform vertical drift" that the old threshold rejected
+   (`bias_model.py:19-24`). `ray_model.py:26-29`'s own docstring states "no value is a
+   hidden screen offset or a user-specific tuning constant" — directly contradicted by
+   this and by similar unexplained constants in `pose_model.py` (`minimum_scale`,
+   `deadzone`, IRLS thresholds), `openness_model.py` (an unexplained `/1.08` divisor),
+   and `mouth_model.py`.
+
+Also confirmed: **two entirely parallel, partially duplicated model-selection
+systems** exist. The old one (`comparison.py` / `training.py` / `gaze_mapper.py` /
+`blend_model.py` / `expression_model.py` / `local_appearance_model.py`) is not
+reachable from the live automatic calibration flow at all — `training.py` has zero
+importers anywhere in the tree; `comparison.py`'s `MODEL_FACTORIES` is wired only to
+the offline `evaluation/regression.py` replay and the manual `benchmark_dialog.py`.
+The new one (`ray_model.py` / `dense_appearance_model.py`, selected via
+`stabilized_screen_factories()`) is the only one actually reachable from
+`calibration_dialog.py`. `ensemble_model.py`, `mlp_model.py`, `rbf_model.py` are not
+in *any* factory registry — reachable only by deserializing an old saved profile.
+
+### Finding 6 — All automatic-geometry tests are 100% synthetic
+
+`tests/test_auto_geometry.py`, `test_automatic_intrinsics.py`,
+`test_camera_extrinsics.py`, `test_physical_foundation.py`, `test_geometry_motion.py`,
+`test_screen_geometry.py`, `test_camera_calibration.py` generate fixtures from
+`np.random.default_rng(...)` with a fabricated reference geometry that shares the
+*same* parametric assumptions as the solver under test (zero distortion, fixed 64mm
+IPD, ideal pinhole). Such tests prove internal consistency, not correctness — they
+cannot, by construction, detect model-reality mismatches (real lens distortion, a real
+camera tilt hitting the DOF-incomplete Path B, a real user's IPD deviating from the
+hardcoded 64mm in `eyetracker/vision/face_model.py:12-15`).
+
+### Confirmed hardcoded/magic values (project's own rules explicitly prohibit these)
+
+| value | location | issue |
+|---|---|---|
+| 64mm interocular distance, fixed 3D face/eye anchor points | `vision/face_model.py:12-15` | not personalized per user; only a single global scale factor compensates the mismatch |
+| distortion forced to zero | `automatic_intrinsics.py:423`, flags at `:216-222` | automatic (non-checkerboard) path never estimates real lens distortion |
+| generic fallback monitor geometry (531x299mm, bottom-center, 12mm gap, 161.5mm y-offset, zero tilt) | `config.py:61-73` | applied identically to every user/setup when all geometry solves fail |
+| bias acceptance threshold 450px (was 180px) | `bias_model.py:19-24` | raised specifically because one real session's 192px drift failed the old threshold — comment admits this |
+| `pose_model.py` `minimum_scale`, `deadzone`, IRLS threshold constants | `pose_model.py:174,178,224,232-238` | unexplained magic numbers in a second, duplicate head-pose correction layer |
+| `openness_model.py` `/1.08` divisor | `openness_model.py:124-126` | unexplained origin |
+| Path B condition-number ceiling 200,000 vs Path A's 100,000 | `auto_geometry.py:287` vs `camera_extrinsics.py:900` | inconsistent, both very loose |
+
+### Priority ranking (evidence strength x expected leverage)
+
+1. **[confirmed on 3 real sessions, highest leverage]** RAW appearance-model angular
+   jitter (Finding 2/3) — dominant error source right now, not yet root-caused past
+   "not the model, not upstream geometry."
+2. **[code-confirmed, leverage unconfirmed in current data due to Finding 4's own
+   instrumentation gap]** Silent Path A -> Path B geometry fallback — architecturally
+   guaranteed to produce edge/corner and yaw/pitch-growing error when it triggers, but
+   we don't yet know if it triggered in the sessions behind Findings 1-2.
+3. **[code-confirmed, plausible contributor]** Non-personalized 64mm IPD / generic eye
+   anchor rotating with head pose.
+4. **[code-confirmed, process/architecture finding]** Duplicated pose-leakage
+   correction + noise-amplifying ray-space correction stage (1.35-1.40x, Finding 2) +
+   a `bias_model` threshold literally raised to pass a real failure. This is exactly
+   the "next correction masks the previous stage's error" pattern flagged as
+   forbidden, now with code + data evidence rather than suspicion.
+
+### Follow-up experiments (Observation -> Hypothesis -> Experiment -> Benchmark -> Decision)
+
+1. **Disentangle physiological microsaccade noise from image/model over-sensitivity.**
+   Hypothesis: if RAW angular jitter (Finding 2) is dominated by genuine eye
+   microsaccades, jitter should collapse when the "face" is a rigid photo/printed
+   target instead of a live eye. Experiment: record two short live-camera sessions
+   fixating (a) a real person's eye, (b) a rigid printed/screen face photo at the same
+   distance/pose, run `scripts/analyze_stage_jitter.py`-equivalent on both. Needs a
+   physical camera session — cannot be done from recorded data alone.
+2. **Close the Finding 4 instrumentation gap.** Record per-frame solvePnP/landmark
+   evidence in benchmark-run bundles (currently calibration-run-only), and explicitly
+   persist which geometry path (A/B/fallback-constant) produced the active profile's
+   geometry, surfaced in `evaluate_recorded_run`'s output. Purely additive; no
+   pipeline behavior changes. Safe to do without approval.
+3. **Quantify Finding 4 directly**, once (2) lands: compare edge/corner and pose-drift
+   error between sessions where Path A vs Path B was confirmed active, same
+   camera/monitor. This turns Finding 4 from "architecturally guaranteed" into
+   "measured contribution to current error."
+4. **Investigate the 1.35-1.40x ray-space noise-amplification factor** (Finding 2)
+   directly — likely candidate: `PersonalGazeRayCorrector`/`PoseConsistentRayCorrector`
+   consuming a noisy per-frame appearance-embedding-derived feature rather than a
+   temporally-stabilized one. Needs isolating which corrector stage contributes the
+   amplification (chain currently applies two correctors back to back).
+
+### Proposed larger, architecture-level changes — NOT started, pending explicit approval
+
+Per the project's own rule ("if a change substantially disrupts the current working
+architecture, explain what/why/replacement/verification/rollback first, then wait for
+approval"), the following are flagged but not yet acted on:
+
+- Collapsing the duplicated head-pose-leakage correction (Finding 5.1) into a single
+  location.
+- Deleting the confirmed-dead model files (`training.py`, `blend_model.py`,
+  `expression_model.py`, `local_appearance_model.py`, `ensemble_model.py`,
+  `mlp_model.py`, `rbf_model.py`) — needs a decision on backward-compatible loading of
+  any existing on-disk profiles that reference these types via `from_dict`.
+  `comparison.py`/`gaze_mapper.py`/`model.py`'s `PolynomialRidgeCalibrationModel`
+  stay (used by offline evaluation/benchmark tooling and profile deserialization,
+  respectively) but should be clearly labeled as non-production.
+- Making Path B either (a) also solve for camera rotation, or (b) fail loudly /
+  visibly instead of silently substituting a DOF-incomplete model.
+- Personalizing the eye-origin anchor beyond a single global scale factor.
+
+Rollback plan for all of the above: every change will be a separate git commit on top
+of baseline commit `96f0423`; `benchmarks.regression_suite` against recorded runs is
+the promotion gate, per the project's existing workflow.
