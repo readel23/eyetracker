@@ -986,3 +986,113 @@ on it further.
   automatic intrinsics (principal point fixed, personal_face_scale applied) narrows the
   47% focal gap at all, now that both are actually independent pieces of evidence
   rather than the same suspected mechanism.
+
+## 2026-08-19 (continued 8) — root cause of the 47% focal gap found: wrong point set, not object scale
+
+Followed up on the flagged "not yet investigated" 47% automatic-focal-length gap
+directly, on the already-recorded 36 intrinsics observations, no new capture needed.
+
+### The rigid 6-point subset has almost no depth structure to fix focal length
+
+`SolvePnPHeadPoseEstimator.RIGID_POINT_POSITIONS` (used, until now, for *both* live
+head-pose tracking and `automatic_intrinsics.py`'s fit) selects landmarks
+`[1, 10, 127, 356, 234, 454]` = nose, forehead, L/R temple, L/R cheek. Printing their
+3D model coordinates: nose and forehead sit on the X=0 midline (contributing width but
+little independent perspective structure of their own), and the other 4 -- all the
+lateral/width information -- sit at Z=94.8-99.1mm, a narrow 4.3mm depth band. There is
+essentially no genuine 3D depth extent in this subset for perspective effects to
+constrain focal length with, and the code's own existing comment already documents why
+these are the chosen points for *pose* purposes ("Lips are intentionally excluded
+because speaking used to move the solvePnP pose") -- a robustness rationale that says
+nothing about whether the subset is *informative* for the different question of fitting
+a shared camera matrix.
+
+### Direct test on the recorded observations
+
+Refit `cv2.calibrateCameraExtended` on the same 36 real views with different landmark
+subsets (bypassing the full pipeline's gates, just the raw solve):
+
+| subset | fx | fy | RMS | distance_mm |
+|---|---|---|---|---|
+| current 6 (nose/forehead/temples/cheeks) | 1108.4 | 1051.1 | 0.86 | 456.6 |
+| + eye corners, no chin (10pt) | 1430.1 | 1374.8 | 3.54 | 615.7 |
+| **all 11 (+ chin)** | **1608.4** | **1540.5** | 3.71 | **704.5** |
+
+All 11 points lands almost exactly on the independent iris-anchored ground truth
+(1605px focal, 680mm true distance) from the earlier `measure_iris_scale.py` session.
+Interleaved-split repeatability, checked before trusting this: current 6-point subset
+disagreed 1.8% (10.4mm) between split halves; all-11 disagreed only 0.3% (2.4mm) --
+*more* stable, not less, despite eye corners/chin being individually less perfectly
+rigid than temples/cheeks. More independent, better-conditioned observations
+outweighed the modest non-rigidity cost.
+
+### Implementation: separate point sets for separate jobs, not a stability regression
+
+Renamed `_rigid_model_points()`/`_rigid_image_points()` (still exist, now used only for
+quality gating) and added `_intrinsics_model_points()`/`_intrinsics_image_points()`
+(all 11 points, used for the actual fit) -- `automatic_intrinsics.py` and
+`head_pose.py`'s live per-frame tracking now deliberately use different point sets for
+different jobs (one-time offline-ish geometry fitting vs. every-frame robustness),
+rather than sharing one subset tuned for the latter's concerns.
+
+Switching the *fit* to all 11 points naturally raises its own overall reprojection RMS
+(the eye-corner/chin points legitimately don't reproject as tightly as the rigid
+subset on their own) past the existing 3.0/4.5px acceptance gate, which was calibrated
+for the old, artificially-tight 6-point-only fit. Rather than loosen that gate with an
+arbitrary new number, decoupled it: `_IntrinsicsFit` now carries a separate
+`rigid_subset_per_view_errors` (the fitted pose's residual measured *only* on the
+historically rigid 6 points, computed post-hoc via `cv2.projectPoints`), and the
+outlier-rejection filter, the RMS/P95 acceptance gate, the cross-holdout generalization
+check (`_pose_diagnostics` now takes an `object_scale` parameter and also measures its
+held-out reprojection error on the rigid subset only), and the confidence formula all
+switched to use this rigid-only residual instead of the mixed one. On the real session:
+rigid-subset RMS/P95 under the all-11 fit is 2.57/2.94px -- comfortably under the
+existing gate -- while the mixed all-11 RMS is 3.71px, which would have been
+(wrongly) rejected had the gate not been decoupled.
+
+One test (`test_intrinsics_ignore_non_rigid_eye_and_jaw_shape_mismatch`) asserted the
+old design's actual mechanism (non-rigid points literally excluded from the fit) and
+necessarily failed once they were included. Checked what the new code actually does
+with that test's deliberately gross shape distortion (7-12px synthetic offset, far
+larger than any real anatomical variation) rather than assuming: it is **rejected**
+by the decoupled rigid-subset gate, not silently absorbed into a biased focal length.
+Renamed and rewrote the test to assert that safe-rejection property instead of the
+now-impossible exclude-by-construction one.
+
+Confidence values from this new point set are on a different, lower absolute scale
+than before (0.86px RMS -> 2.57px RMS is a real change in what "good" looks like
+numerically) and were *not* renormalized/recalibrated to look similar to the old
+scale, for the same reason `personal_face_scale`'s plausibility range and every other
+threshold in this file was chosen from evidence rather than convenience: recalibrating
+the confidence formula's divisor constants for the new regime would need data from
+more than one camera/session, which is not available yet. Confidence remains
+unconsumed by any gate (see the earlier principal-point-fix entry), so this is a
+labelling change, not a behavioural one.
+
+### Cross-session validation (not just the one heavily-analyzed session)
+
+Replayed every recorded calibration bundle with automatic-intrinsics evidence (6 of the
+~46 on disk have it; most predate this evidence being recorded at all). Four sessions
+from 2026-08-13 (a different day than the main analysis session) and the 2026-08-19
+session all land in a **consistent fx~1470-1610px cluster** -- plausibly the same
+physical camera/lens across days -- a real cross-session agreement check, not a single
+number that could be an artifact of one capture. One 2026-08-14 session is now
+rejected (RMS 3.11, marginally over the 3.0 gate) where it was not investigated before;
+not pursued further here since the gate is doing its job (declining to certify a
+noisier capture) rather than obviously misbehaving.
+
+Also discovered, while replaying every bundle for this cross-check, an unrelated
+pre-existing crash (`IndexError` in `evaluation/regression.py:_evaluate_stages`,
+`np.percentile` on an empty `rotation_magnitude` array) affecting several 2026-08-14
+benchmark-type bundles. Confirmed via `git stash` that this crashes identically on the
+pre-this-session baseline -- not introduced today. Flagged, not fixed; out of scope for
+the intrinsics work and does not block it.
+
+### Next: apply this to live head-pose tracking
+
+The one-time `automatic_intrinsics.py` fit is now well-corrected. The confirmed live
+distance error (444mm vs ~600-680mm true) still lives in `head_pose.py`'s per-frame
+solvePnP, which still uses only the original 6-point rigid subset with an unscaled
+canonical model -- unchanged by anything in this entry. That is the next, higher-blast-
+-radius step flagged in the previous entry, now with a corrected, validated intrinsics
+matrix to build on rather than the mis-scaled focal length replaced here.

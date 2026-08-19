@@ -29,15 +29,50 @@ _EYE_CORNER_PAIRS = ((3, 4), (5, 6))
 _PLAUSIBLE_SCALE_RANGE = (0.75, 1.35)
 
 
-def _rigid_model_points() -> NDArray[np.float64]:
-    return SolvePnPHeadPoseEstimator.MODEL_POINTS[SolvePnPHeadPoseEstimator.RIGID_POINT_POSITIONS]
+def _intrinsics_model_points() -> NDArray[np.float64]:
+    """The point set used to fit focal length -- deliberately not
+    `SolvePnPHeadPoseEstimator.RIGID_POINT_POSITIONS`.
+
+    That 6-point subset (nose, forehead, temples, cheeks) is tuned for live
+    per-frame pose *robustness*: it excludes the mouth because speaking used to
+    move the solvePnP pose, and it is dominated by the temple/cheek pair, whose
+    visible position slides across the skull's rounded surface as the head
+    turns rather than staying at a fixed physical point. For live tracking
+    that is the right trade-off. But it also means those 4 of 6 points sit at
+    a narrow Z range (94.8-99.1mm) with almost no depth structure outside
+    them (the other two, nose and forehead, sit on the X=0 midline and
+    contribute width, i.e. contribute little independent perspective
+    information toward focal length either) -- there just is not enough
+    genuine 3D depth extent in that subset to strongly constrain focal length
+    from perspective effects. Measured directly on a real recorded session
+    (docs/RESEARCH_LOG.md): fitting with the 6-point rigid subset gave a focal
+    length of 1108px against an independent (iris-anchored, tape-measured)
+    ground truth of 1605px -- a 31% error -- while fitting with all 11 points
+    (adding the eye corners and chin, whose Z depth of 0-43mm gives the fit
+    real perspective structure to work with) gave 1608px, and was *also* more
+    repeatable across interleaved-split refits (0.3% vs 1.8% focal
+    disagreement) despite the eye corners and chin being individually less
+    perfectly rigid than temples/cheeks. Automatic-intrinsics fitting is a
+    one-time, offline-ish process that can afford the full point set for
+    better-conditioned geometry; live per-frame pose tracking keeps its own,
+    separate, robustness-first subset unchanged.
+    """
+    return SolvePnPHeadPoseEstimator.MODEL_POINTS
 
 
-def _rigid_image_points(observation: IntrinsicsObservation) -> NDArray[np.float64]:
+def _intrinsics_image_points(observation: IntrinsicsObservation) -> NDArray[np.float64]:
     points = np.asarray(observation.landmark_points_px, dtype=np.float64)
     if points.shape != (len(SolvePnPHeadPoseEstimator.MODEL_POINTS), 2):
         raise ValueError("automatic intrinsics landmark evidence has an invalid shape")
-    return points[SolvePnPHeadPoseEstimator.RIGID_POINT_POSITIONS]
+    return points
+
+
+def _rigid_model_points() -> NDArray[np.float64]:
+    """The historically rigid 6-point subset, used only for post-hoc quality
+    gating of a fit produced from `_intrinsics_model_points()`'s full 11 --
+    not for the fit itself. See `_IntrinsicsFit.rigid_subset_per_view_errors`.
+    """
+    return SolvePnPHeadPoseEstimator.MODEL_POINTS[SolvePnPHeadPoseEstimator.RIGID_POINT_POSITIONS]
 
 
 def personal_face_scale(observations: list[IntrinsicsObservation]) -> float | None:
@@ -267,6 +302,18 @@ class _IntrinsicsFit:
     per_view_errors: NDArray[np.float64]
     focal_uncertainty_relative: float
     principal_point_uncertainty_px: float
+    # Reprojection error of *only* the historically rigid 6-point subset
+    # (nose, forehead, temples, cheeks), evaluated at the same fitted per-view
+    # pose but restricted to those points, even though the fit itself used all
+    # 11. Quality/outlier gating uses this instead of `per_view_errors`
+    # because the eye-corner/chin points included in the fit for their
+    # perspective information are individually less perfectly rigid and
+    # legitimately carry a higher residual on their own (measured on a real
+    # session: rigid-subset RMS ~2.6px vs eye/chin-subset RMS ~4.7px under the
+    # same fit) -- mixing them into one quality number would either force
+    # loosening the gate for everyone or reject good fits. See
+    # docs/RESEARCH_LOG.md and _intrinsics_model_points().
+    rigid_subset_per_view_errors: NDArray[np.float64]
 
 
 def _fit_pinhole(
@@ -288,9 +335,9 @@ def _fit_pinhole(
     # separate face-model-scale error that biases every reported per-view
     # distance and, more importantly, every live solvePnP XYZ estimate in
     # head_pose.py once personalized there too.
-    scaled_model = _rigid_model_points() * float(object_scale)
+    scaled_model = _intrinsics_model_points() * float(object_scale)
     object_points = [scaled_model.astype(np.float32).copy() for _ in observations]
-    image_points = [_rigid_image_points(item).astype(np.float32) for item in observations]
+    image_points = [_intrinsics_image_points(item).astype(np.float32) for item in observations]
     focal = float(max(width, height))
     initial = np.asarray(
         [[focal, 0.0, width / 2.0], [0.0, focal, height / 2.0], [0.0, 0.0, 1.0]],
@@ -318,13 +365,15 @@ def _fit_pinhole(
         | cv2.CALIB_FIX_PRINCIPAL_POINT
     )
     try:
-        rms, matrix, _, _, _, intrinsic_std, _, per_view = cv2.calibrateCameraExtended(
-            object_points,
-            image_points,
-            image_size,
-            initial,
-            np.zeros(5, dtype=np.float64),
-            flags=flags,
+        rms, matrix, distortion, rvecs, tvecs, intrinsic_std, _, per_view = (
+            cv2.calibrateCameraExtended(
+                object_points,
+                image_points,
+                image_size,
+                initial,
+                np.zeros(5, dtype=np.float64),
+                flags=flags,
+            )
         )
     except cv2.error as exc:
         raise ValueError("automatic pinhole solve failed") from exc
@@ -337,12 +386,24 @@ def _fit_pinhole(
         )
     )
     principal_uncertainty = float(math.hypot(standard[2], standard[3]))
+    rigid_model = _rigid_model_points() * float(object_scale)
+    rigid_positions = SolvePnPHeadPoseEstimator.RIGID_POINT_POSITIONS
+    rigid_errors = []
+    for index in range(len(observations)):
+        projected, _ = cv2.projectPoints(
+            rigid_model, rvecs[index], tvecs[index], matrix, distortion
+        )
+        residual = np.linalg.norm(
+            projected.reshape(-1, 2) - image_points[index][rigid_positions], axis=1
+        )
+        rigid_errors.append(float(np.sqrt(np.mean(residual**2))))
     return _IntrinsicsFit(
         np.asarray(matrix, dtype=np.float64),
         float(rms),
         per_view_errors,
         focal_uncertainty,
         principal_uncertainty,
+        np.asarray(rigid_errors, dtype=np.float64),
     )
 
 
@@ -353,13 +414,26 @@ def _rotation_distance_degrees(first: NDArray[np.float64], second: NDArray[np.fl
 
 
 def _pose_diagnostics(
-    observations: list[IntrinsicsObservation], matrix: NDArray[np.float64]
+    observations: list[IntrinsicsObservation],
+    matrix: NDArray[np.float64],
+    object_scale: float = 1.0,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Held-out pose reconstruction and rotation-agreement diagnostics.
+
+    solvePnP itself uses all 11 points -- more points make for a better-posed
+    solve -- but the returned reprojection error is measured on the rigid
+    6-point subset only, for the same reason `_fit_pinhole` gates on it: the
+    eye-corner/chin points legitimately reproject less tightly on their own,
+    and this reprojection error is compared directly against the rigid-only
+    fit-quality gate in `estimate_automatic_intrinsics`.
+    """
+    rigid_model = _rigid_model_points() * float(object_scale)
+    rigid_positions = SolvePnPHeadPoseEstimator.RIGID_POINT_POSITIONS
     reprojection_errors = []
     rotation_errors = []
     for item in observations:
-        model_points = _rigid_model_points()
-        image_points = _rigid_image_points(item)
+        model_points = _intrinsics_model_points() * float(object_scale)
+        image_points = _intrinsics_image_points(item)
         rotation_guess = np.zeros((3, 1), dtype=np.float64)
         translation_guess = np.asarray([[0.0], [0.0], [600.0]], dtype=np.float64)
         try:
@@ -378,13 +452,13 @@ def _pose_diagnostics(
         if not success or float(translation[2, 0]) <= 1.0:
             continue
         projected, _ = cv2.projectPoints(
-            model_points,
+            rigid_model,
             rotation,
             translation,
             matrix,
             np.zeros(5, dtype=np.float64),
         )
-        residuals = np.linalg.norm(projected.reshape(-1, 2) - image_points, axis=1)
+        residuals = np.linalg.norm(projected.reshape(-1, 2) - image_points[rigid_positions], axis=1)
         reprojection_errors.append(float(np.sqrt(np.mean(residuals**2))))
         if item.facial_rotation_matrix is not None:
             pnp_rotation, _ = cv2.Rodrigues(rotation)
@@ -437,12 +511,18 @@ def estimate_automatic_intrinsics(
     face_scale = personal_face_scale(observations)
     object_scale = face_scale if face_scale is not None else 1.0
     initial_fit = _fit_pinhole(observations, image_size, object_scale)
-    median = float(np.median(initial_fit.per_view_errors))
-    mad = float(np.median(np.abs(initial_fit.per_view_errors - median))) * 1.4826
+    # Outlier rejection and the acceptance gate below both use the rigid-only
+    # residual, not the full-11-point per_view_errors: the eye-corner/chin
+    # points are included in the fit for their perspective information, not
+    # because they are expected to reproject as tightly as the rigid subset,
+    # so gating on the mixed residual would either reject good fits or force
+    # loosening the gate for everyone. See _IntrinsicsFit.rigid_subset_per_view_errors.
+    median = float(np.median(initial_fit.rigid_subset_per_view_errors))
+    mad = float(np.median(np.abs(initial_fit.rigid_subset_per_view_errors - median))) * 1.4826
     limit = max(2.5, median + 3.5 * max(mad, 0.1))
     kept = [
         item
-        for item, error in zip(observations, initial_fit.per_view_errors, strict=True)
+        for item, error in zip(observations, initial_fit.rigid_subset_per_view_errors, strict=True)
         if float(error) <= limit
     ]
     if len(kept) < 20:
@@ -451,14 +531,14 @@ def estimate_automatic_intrinsics(
     splits = [_fit_pinhole(kept[offset::2], image_size, object_scale) for offset in (0, 1)]
     cross_errors = np.concatenate(
         (
-            _pose_diagnostics(kept[1::2], splits[0].matrix)[0],
-            _pose_diagnostics(kept[::2], splits[1].matrix)[0],
+            _pose_diagnostics(kept[1::2], splits[0].matrix, object_scale)[0],
+            _pose_diagnostics(kept[::2], splits[1].matrix, object_scale)[0],
         )
     )
     if len(cross_errors) < max(12, len(kept) // 2):
         raise ValueError("automatic intrinsics failed held-out pose reconstruction")
     cross_p95 = float(np.percentile(cross_errors, 95))
-    _, rotation_errors = _pose_diagnostics(kept, fit.matrix)
+    _, rotation_errors = _pose_diagnostics(kept, fit.matrix, object_scale)
     rotation_median = float(np.median(rotation_errors)) if len(rotation_errors) >= 12 else math.nan
     rotation_p95 = (
         float(np.percentile(rotation_errors, 95)) if len(rotation_errors) >= 12 else math.nan
@@ -472,14 +552,15 @@ def estimate_automatic_intrinsics(
     width, height = image_size
     fx, fy = float(fit.matrix[0, 0]), float(fit.matrix[1, 1])
     cx, cy = float(fit.matrix[0, 2]), float(fit.matrix[1, 2])
-    p95 = float(np.percentile(fit.per_view_errors, 95))
+    rigid_rms = float(np.sqrt(np.mean(fit.rigid_subset_per_view_errors**2)))
+    p95 = float(np.percentile(fit.rigid_subset_per_view_errors, 95))
     if not 0.45 * max(image_size) <= min(fx, fy) <= max(fx, fy) <= 3.0 * max(image_size):
         raise ValueError("automatic intrinsics produced implausible focal lengths")
     if not 0.7 <= fx / fy <= 1.3 or not (0.0 <= cx <= width and 0.0 <= cy <= height):
         raise ValueError("automatic intrinsics produced implausible pixel geometry")
-    if fit.rms > 3.0 or p95 > 4.5:
+    if rigid_rms > 3.0 or p95 > 4.5:
         raise ValueError(
-            f"automatic intrinsics reprojection is too large ({fit.rms:.2f}/{p95:.2f} px)"
+            f"automatic intrinsics reprojection is too large ({rigid_rms:.2f}/{p95:.2f} px)"
         )
     if cross_p95 > max(4.5, p95 * 1.5):
         raise ValueError(
@@ -518,9 +599,17 @@ def estimate_automatic_intrinsics(
     # resulting number non-comparable with confidences recorded by earlier
     # versions; it is a relative quality score, and nothing currently gates on
     # an absolute threshold (see docs/RESEARCH_LOG.md).
+    #
+    # Uses rigid_rms, not fit.rms: fit.rms mixes in the eye-corner/chin points'
+    # legitimately higher residual (they are fit for their perspective
+    # information, not because they reproject as tightly as the rigid subset),
+    # which would otherwise report a low confidence for an accurate fit purely
+    # because it now uses more points -- the same reasoning as the acceptance
+    # gate a few lines above, which already uses rigid_rms/p95 instead of
+    # fit.rms/fit's own percentile.
     confidence = float(
         np.clip(
-            math.exp(-fit.rms / 2.0)
+            math.exp(-rigid_rms / 2.0)
             * math.exp(-p95 / 3.0)
             * math.exp(-split_focal / 0.08)
             * math.exp(-fit.focal_uncertainty_relative / 0.10),

@@ -206,10 +206,22 @@ def test_multiview_face_intrinsics_constrains_the_principal_point_to_the_image_c
     assert estimate.principal_point_uncertainty_px == pytest.approx(0.0)
 
 
-def test_intrinsics_ignore_non_rigid_eye_and_jaw_shape_mismatch() -> None:
+def test_intrinsics_rejects_rather_than_silently_absorbs_a_gross_shape_mismatch() -> None:
+    """The chin and eye corners now participate in the fit (see
+    _intrinsics_model_points()'s docstring for why), so a badly shape-mismatched
+    capture -- not just uniform scale, but per-point distortion no real face
+    has -- can no longer be excluded by construction. It should instead be
+    caught by the rigid-subset quality gate and rejected outright, rather than
+    silently accepted with a biased focal length. This replaces a prior version
+    of this test asserting the old exclude-by-construction behaviour, which the
+    new point set makes impossible to preserve; rejection is the safe
+    replacement property. A real session's actual eye-corner shape variation
+    (measured at ~8.7% between outer and inner corner ratios,
+    docs/RESEARCH_LOG.md) is far smaller than this synthetic distortion and is
+    NOT rejected -- see test_iris_scale_is_reported_without_materially_moving_...
+    and the real-data evidence cited in _intrinsics_model_points().
+    """
     observations = []
-    # The chin and eye corners vary with identity, eyelid motion and tracking
-    # state.  A camera model must not bend to explain those non-rigid points.
     non_rigid = np.asarray([2, 3, 4, 5, 6])
     base = _synthetic_observations()
     for index, item in enumerate(base):
@@ -228,12 +240,8 @@ def test_intrinsics_ignore_non_rigid_eye_and_jaw_shape_mismatch() -> None:
             )
         )
 
-    estimate = estimate_automatic_intrinsics(observations, camera_index=0)
-
-    assert estimate.rms_px < 0.5
-    assert estimate.p95_view_rms_px < 0.7
-    assert abs(estimate.intrinsics.matrix[0, 0] - 930.0) < 35.0
-    assert abs(estimate.intrinsics.matrix[1, 1] - 918.0) < 35.0
+    with pytest.raises(ValueError, match="reprojection is too large"):
+        estimate_automatic_intrinsics(observations, camera_index=0)
 
 
 def test_multiview_face_intrinsics_rejects_unobservable_pose_coverage() -> None:
