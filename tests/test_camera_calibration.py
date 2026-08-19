@@ -52,6 +52,67 @@ def test_intrinsics_fingerprint_changes_with_the_optical_model() -> None:
     assert original.fingerprint != changed.fingerprint
 
 
+def test_face_scale_defaults_to_unscaled_and_round_trips(tmp_path: Path) -> None:
+    default = _intrinsics()
+    assert default.face_scale == 1.0
+
+    personalized = CameraIntrinsics(
+        camera_index=default.camera_index,
+        calibration_width=default.calibration_width,
+        calibration_height=default.calibration_height,
+        matrix=default.matrix,
+        distortion=default.distortion,
+        rms_error=default.rms_error,
+        image_count=default.image_count,
+        source="automatic-face-pinhole",
+        face_scale=1.15,
+    )
+    restored = CameraIntrinsics.from_dict(personalized.to_dict())
+    assert restored.face_scale == pytest.approx(1.15)
+
+    # A dict saved before this field existed must default to the unscaled
+    # canonical model, not raise or silently invent a value.
+    legacy_dict = personalized.to_dict()
+    del legacy_dict["face_scale"]
+    assert CameraIntrinsics.from_dict(legacy_dict).face_scale == 1.0
+
+    # face_scale is not a resolution-dependent pixel quantity, so it must
+    # survive .scaled() unchanged, and must persist through the on-disk store.
+    assert personalized.scaled(640, 360).face_scale == pytest.approx(1.15)
+    store = CameraCalibrationStore(tmp_path / "intrinsics.json")
+    store.save(personalized)
+    loaded = store.load(
+        personalized.camera_index, personalized.calibration_width, personalized.calibration_height
+    )
+    assert loaded is not None and loaded.face_scale == pytest.approx(1.15)
+
+
+def test_face_scale_changes_the_fingerprint() -> None:
+    """face_scale changes the eye-origin/head-pose geometry computed from this
+    intrinsics object just as much as the camera matrix does (see
+    vision/head_pose.py, gaze/ethxgaze.py), so a calibration profile fitted
+    against one value must not be silently reused after it changes."""
+    base = _intrinsics()
+    rescaled = CameraIntrinsics.from_dict({**base.to_dict(), "face_scale": 1.15})
+
+    assert base.fingerprint != rescaled.fingerprint
+
+
+@pytest.mark.parametrize("bad_scale", [0.0, -1.0, 0.4, 2.5, float("nan"), float("inf")])
+def test_face_scale_rejects_implausible_values(bad_scale: float) -> None:
+    with pytest.raises(ValueError):
+        CameraIntrinsics(
+            camera_index=0,
+            calibration_width=1280,
+            calibration_height=720,
+            matrix=np.asarray([[900.0, 0.0, 640.0], [0.0, 880.0, 360.0], [0.0, 0.0, 1.0]]),
+            distortion=np.asarray([0.05, -0.02, 0.001, -0.001, 0.0]),
+            rms_error=0.21,
+            image_count=20,
+            face_scale=bad_scale,
+        )
+
+
 def test_calibration_recovers_synthetic_camera() -> None:
     columns, rows = 9, 6
     board = np.zeros((columns * rows, 3), dtype=np.float32)

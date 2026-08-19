@@ -144,7 +144,14 @@ class SolvePnPHeadPoseEstimator(HeadPoseEstimator):
         if face.landmarks_pixels.shape[0] <= int(self.LANDMARK_INDICES.max()):
             return HeadPose()
         evidence_points = face.landmarks_pixels[self.LANDMARK_INDICES, :2].astype(np.float64)
-        model_points = self.MODEL_POINTS[self.RIGID_POINT_POSITIONS]
+        # This user's face/eye scale relative to the canonical model
+        # (calibration.automatic_intrinsics.personal_face_scale, carried on
+        # CameraIntrinsics so it always travels and is applied atomically
+        # together with the camera matrix it was fitted alongside -- see
+        # VisionPipeline.set_camera_intrinsics). 1.0 (unscaled) until a
+        # personalized value has been calibrated and applied.
+        face_scale = self.intrinsics.face_scale if self.intrinsics is not None else 1.0
+        model_points = self.MODEL_POINTS[self.RIGID_POINT_POSITIONS] * face_scale
         image_points = evidence_points[self.RIGID_POINT_POSITIONS]
         if self.intrinsics is None:
             focal_length = float(max(width, height))

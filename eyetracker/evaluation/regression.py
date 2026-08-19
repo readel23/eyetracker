@@ -882,6 +882,14 @@ def _head_pose_reprojection_report(
     context = metadata.get("context")
     intrinsics = context.get("camera_intrinsics") if isinstance(context, dict) else None
     calibrated = isinstance(intrinsics, dict)
+    if calibrated:
+        # The schema's model_points_mm is the static canonical model; the
+        # personal face scale actually in effect at capture time travels on
+        # the recorded camera_intrinsics (CameraIntrinsics.face_scale), not on
+        # the schema, so it must be applied here to replay the exact geometry
+        # that produced this evidence rather than silently reprojecting
+        # against the unscaled model.
+        model_points = model_points * float(intrinsics.get("face_scale", 1.0))
     errors = []
     point_p95 = []
     all_landmark_errors = []

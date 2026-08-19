@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from dataclasses import dataclass
 from datetime import datetime
@@ -36,6 +37,18 @@ class CameraIntrinsics:
     rejected_image_count: int = 0
     source: str = "checkerboard"
     confidence: float = 1.0
+    # This user's face/eye scale relative to the canonical MediaPipe model
+    # (eyetracker.calibration.automatic_intrinsics.personal_face_scale), applied
+    # to the same rigid model points used for live solvePnP head-pose tracking
+    # and to the eye/face-centre offsets used for the gaze-ray origin -- see
+    # vision/head_pose.py and gaze/ethxgaze.py. 1.0 (the canonical, unscaled
+    # model) for checkerboard-sourced intrinsics, which measure the lens, not
+    # the face, and for any automatic-intrinsics run with too little iris
+    # evidence to estimate it. Carried on this object (rather than a separate
+    # store) because it must always travel and be applied atomically together
+    # with the camera matrix it was fitted alongside -- see
+    # VisionPipeline.set_camera_intrinsics.
+    face_scale: float = 1.0
 
     def __post_init__(self) -> None:
         matrix = np.asarray(self.matrix, dtype=np.float64)
@@ -55,6 +68,8 @@ class CameraIntrinsics:
             raise ValueError("rejected camera image count cannot be negative")
         if not self.source or not 0.0 <= self.confidence <= 1.0:
             raise ValueError("camera calibration provenance is invalid")
+        if not math.isfinite(self.face_scale) or not 0.5 <= self.face_scale <= 2.0:
+            raise ValueError("camera calibration face scale is invalid")
         object.__setattr__(self, "matrix", matrix)
         object.__setattr__(self, "distortion", distortion)
         object.__setattr__(self, "per_view_errors", errors)
@@ -81,6 +96,7 @@ class CameraIntrinsics:
             rejected_image_count=self.rejected_image_count,
             source=self.source,
             confidence=self.confidence,
+            face_scale=self.face_scale,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -96,17 +112,25 @@ class CameraIntrinsics:
             "rejected_image_count": self.rejected_image_count,
             "source": self.source,
             "confidence": self.confidence,
+            "face_scale": self.face_scale,
         }
 
     @property
     def fingerprint(self) -> str:
-        """Identify the optical model used by metric camera geometry."""
+        """Identify the optical/face model used by metric camera geometry.
+
+        Includes face_scale: it changes the eye-origin and head-pose distance
+        computed from this camera matrix just as much as the matrix itself
+        does, so a calibration profile fitted against one face_scale must not
+        be silently reused after a recalibration changes it.
+        """
         payload = {
             "camera_index": self.camera_index,
             "width": self.calibration_width,
             "height": self.calibration_height,
             "matrix": np.round(self.matrix, 10).tolist(),
             "distortion": np.round(self.distortion, 10).tolist(),
+            "face_scale": round(self.face_scale, 10),
         }
         serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
@@ -125,6 +149,7 @@ class CameraIntrinsics:
             rejected_image_count=int(data.get("rejected_image_count", 0)),
             source=str(data.get("source", "checkerboard")),
             confidence=float(data.get("confidence", 1.0)),
+            face_scale=float(data.get("face_scale", 1.0)),
         )
 
 

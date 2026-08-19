@@ -271,8 +271,19 @@ class ETHXGazeEstimator(GazeEstimator):
         started = time.perf_counter()
         head_rotation, _ = cv2.Rodrigues(head_pose.rotation_vector)
         translation = head_pose.translation_vector.reshape(3).astype(np.float64)
-        face_center = translation + head_rotation @ self._FACE_CENTER_MODEL_MM
-        eye_center = translation + head_rotation @ self._EYE_CENTER_MODEL_MM
+        # `translation` already reflects this user's personal face scale: it
+        # came from a solvePnP solve (vision/head_pose.py) fitted against the
+        # same scaled rigid model points, so a bigger/smaller assumed object
+        # naturally yields a proportionally bigger/smaller fitted distance.
+        # FACE_CENTER_MODEL_MM/EYE_CENTER_MODEL_MM are offsets from that same
+        # solvePnP origin in the same canonical model's units, and must be
+        # scaled by the same factor to stay geometrically consistent with the
+        # now-scaled translation -- otherwise the eye-ray origin would combine
+        # a correctly-scaled position with a residually wrong-scale offset,
+        # reintroducing exactly the kind of error this was meant to fix.
+        face_scale = self.intrinsics.face_scale if self.intrinsics is not None else 1.0
+        face_center = translation + head_rotation @ (self._FACE_CENTER_MODEL_MM * face_scale)
+        eye_center = translation + head_rotation @ (self._EYE_CENTER_MODEL_MM * face_scale)
         normalizing_rotation = compute_normalizing_rotation(face_center, head_rotation)
 
         height, width = image_bgr.shape[:2]

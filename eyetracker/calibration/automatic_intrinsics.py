@@ -629,6 +629,12 @@ def estimate_automatic_intrinsics(
         rejected_image_count=len(observations) - len(kept),
         source="automatic-face-pinhole",
         confidence=confidence,
+        # This is the whole point of computing personal_face_scale: it must
+        # travel with the matrix it was fitted alongside so live head-pose
+        # tracking (vision/head_pose.py) and the gaze-ray origin
+        # (gaze/ethxgaze.py) apply the same personalization, not just the
+        # one-time intrinsics fit above.
+        face_scale=object_scale,
     )
     return AutomaticIntrinsicsEstimate(
         intrinsics,

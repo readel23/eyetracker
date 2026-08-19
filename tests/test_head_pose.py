@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 import pytest
 
+from eyetracker.camera.calibration import CameraIntrinsics
 from eyetracker.vision.geometry import rotation_matrix_to_euler_degrees
 from eyetracker.vision.head_pose import (
     SolvePnPHeadPoseEstimator,
@@ -14,13 +15,23 @@ from eyetracker.vision.head_pose import (
 from eyetracker.vision.models import FaceObservation
 
 
-def _synthetic_face(noise_px: float = 0.0) -> FaceObservation:
+def _synthetic_face(
+    noise_px: float = 0.0,
+    *,
+    matrix: np.ndarray | None = None,
+    translation: np.ndarray | None = None,
+    face_scale: float = 1.0,
+) -> FaceObservation:
     width, height = 1280, 720
-    matrix = np.asarray([[1280.0, 0.0, width / 2.0], [0.0, 1280.0, height / 2.0], [0.0, 0.0, 1.0]])
+    if matrix is None:
+        matrix = np.asarray(
+            [[1280.0, 0.0, width / 2.0], [0.0, 1280.0, height / 2.0], [0.0, 0.0, 1.0]]
+        )
     rotation = np.asarray([[0.04], [0.12], [-0.02]], dtype=np.float64)
-    translation = np.asarray([[10.0], [-5.0], [650.0]], dtype=np.float64)
+    if translation is None:
+        translation = np.asarray([[10.0], [-5.0], [650.0]], dtype=np.float64)
     projected, _ = cv2.projectPoints(
-        SolvePnPHeadPoseEstimator.MODEL_POINTS,
+        SolvePnPHeadPoseEstimator.MODEL_POINTS * face_scale,
         rotation,
         translation,
         matrix,
@@ -76,6 +87,68 @@ def test_non_rigid_chin_and_eye_contours_do_not_bias_metric_pose() -> None:
 
     np.testing.assert_allclose(moved.translation_vector, clean.translation_vector, atol=1e-5)
     np.testing.assert_allclose(moved.rotation_vector, clean.rotation_vector, atol=1e-5)
+
+
+def _make_intrinsics(face_scale: float) -> CameraIntrinsics:
+    return CameraIntrinsics(
+        camera_index=0,
+        calibration_width=1280,
+        calibration_height=720,
+        matrix=np.asarray([[1280.0, 0.0, 640.0], [0.0, 1280.0, 360.0], [0.0, 0.0, 1.0]]),
+        distortion=np.zeros(5),
+        rms_error=0.5,
+        image_count=36,
+        source="automatic-face-pinhole",
+        face_scale=face_scale,
+    )
+
+
+def test_unscaled_model_biases_distance_for_a_larger_than_canonical_face() -> None:
+    """A user whose face is genuinely 15% larger than the canonical model,
+    viewed with no face_scale correction (today's live default until a
+    personal_face_scale has been calibrated and applied), should solve to a
+    distance biased below the true one -- solvePnP fits a too-small assumed
+    object more closely to the camera to reproduce the same apparent size.
+    This is the mechanism behind the ~444mm-vs-~600-680mm-true live distance
+    error in docs/RESEARCH_LOG.md.
+    """
+    true_translation = np.asarray([[10.0], [-5.0], [650.0]], dtype=np.float64)
+    face = _synthetic_face(translation=true_translation, face_scale=1.15)
+
+    estimate = SolvePnPHeadPoseEstimator().estimate(face, (1280, 720))
+
+    assert estimate.tz < 650.0 * 0.95
+
+
+def test_personal_face_scale_recovers_the_true_distance() -> None:
+    """The same 15%-larger-than-canonical face, now with the correct
+    face_scale carried on CameraIntrinsics (as automatic_intrinsics.py's
+    personal_face_scale, or a future live-calibrated equivalent, would
+    provide) -- the solved distance should land on the true one instead."""
+    true_translation = np.asarray([[10.0], [-5.0], [650.0]], dtype=np.float64)
+    face = _synthetic_face(translation=true_translation, face_scale=1.15)
+
+    estimate = SolvePnPHeadPoseEstimator(_make_intrinsics(1.15)).estimate(face, (1280, 720))
+
+    assert estimate.tz == pytest.approx(650.0, rel=0.02)
+    assert estimate.tx == pytest.approx(10.0, abs=2.0)
+    assert estimate.ty == pytest.approx(-5.0, abs=2.0)
+
+
+def test_default_face_scale_is_unscaled_canonical_model() -> None:
+    """CameraIntrinsics with no face_scale specified (checkerboard-sourced
+    intrinsics, or any legacy/older saved profile) must reproduce today's
+    plain canonical-model behaviour exactly, not a silently different one."""
+    face = _synthetic_face()
+
+    without_intrinsics = SolvePnPHeadPoseEstimator().estimate(face, (1280, 720))
+    with_default_scale = SolvePnPHeadPoseEstimator(_make_intrinsics(1.0)).estimate(
+        face, (1280, 720)
+    )
+
+    np.testing.assert_allclose(
+        with_default_scale.translation_vector, without_intrinsics.translation_vector, atol=0.5
+    )
 
 
 def test_head_pose_model_uses_mediapipe_camera_coordinate_convention() -> None:

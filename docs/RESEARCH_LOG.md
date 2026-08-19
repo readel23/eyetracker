@@ -1096,3 +1096,119 @@ solvePnP, which still uses only the original 6-point rigid subset with an unscal
 canonical model -- unchanged by anything in this entry. That is the next, higher-blast-
 -radius step flagged in the previous entry, now with a corrected, validated intrinsics
 matrix to build on rather than the mis-scaled focal length replaced here.
+
+## 2026-08-19 (continued 9) — face_scale threaded into live tracking; validated on the user's own session
+
+Applied `personal_face_scale` (renamed conceptually to just "face_scale" once it
+travels beyond the one-time fit) to the live path: `vision/head_pose.py`'s per-frame
+solvePnP and `gaze/ethxgaze.py`'s face-centre/eye-centre computation, the two places
+that use the canonical face model every frame during real tracking, per the plan from
+the previous two entries.
+
+### Design: carried on `CameraIntrinsics`, not a separate channel
+
+Added `CameraIntrinsics.face_scale: float = 1.0` (structural validity gate 0.5-2.0,
+distinct from and looser than `personal_face_scale`'s own 0.75-1.35 plausibility
+gate -- the dataclass should only catch corrupted values, not re-implement the
+business-logic bound a different function already owns). Chose `CameraIntrinsics`
+deliberately over a new, separate persistence channel: it is already the object that
+travels from one-time calibration into live tracking, atomically, via the existing
+`VisionPipeline.set_camera_intrinsics()` (which the code's own comment already notes
+must update both consumers together: "updating only solvePnP would create a
+geometrically inconsistent eye origin and gaze vector" -- face_scale is exactly the
+same kind of atomicity requirement, just for a different, complementary quantity).
+`face_scale` now:
+- round-trips through `to_dict`/`from_dict` and the on-disk `CameraCalibrationStore`,
+  defaulting to `1.0` for any dict saved before this field existed;
+- is included in `.fingerprint` (deliberately invalidates a calibration profile fitted
+  against the old, unscaled geometry once a personalized scale is calibrated -- the
+  same "don't silently reuse a profile against changed geometry" principle the
+  project already applies to the camera matrix itself);
+- is preserved unchanged by `.scaled()` (it is not a resolution-dependent pixel
+  quantity);
+- is supplied by `automatic_intrinsics.py`'s `estimate_automatic_intrinsics` (the
+  `object_scale` local variable already computed there was silently *not* being
+  threaded into the returned `CameraIntrinsics` until this entry -- an oversight in
+  the original implementation, caught while wiring the live path).
+
+`vision/head_pose.py`: `SolvePnPHeadPoseEstimator.estimate()` now scales the rigid
+6-point model by `self.intrinsics.face_scale` (1.0 when `intrinsics` is `None`)
+before solving -- the resulting `translation` naturally comes out proportionally
+larger/smaller, matching the real face. `gaze/ethxgaze.py`: `FACE_CENTER_MODEL_MM`
+and `EYE_CENTER_MODEL_MM` are scaled by the same factor before being added to that
+(already-scaled) translation -- these are offsets from the same solvePnP origin in
+the same canonical model's units, so leaving them unscaled while the translation is
+now scaled would reintroduce a residual, inconsistent version of the exact error
+being fixed.
+
+`evaluation/regression.py`'s `_head_pose_reprojection_report` (offline replay
+diagnostic) was also updated to scale `model_points_mm` by the recorded run's
+`context["camera_intrinsics"]["face_scale"]` before reprojecting -- otherwise replay
+of a session that used a personalized scale would misreport reprojection error
+against the wrong-sized model.
+
+**Known, documented gap, not fixed here**: `gaze/binocular_iris.py`'s
+`BinocularIrisRayCorrector` also calls `vision/face_model.py:eye_origins_from_pose()`
+with the same canonical, unscaled `LEFT_EYE_CENTER_MODEL_MM`/`RIGHT_EYE_CENTER_MODEL_MM`
+constants, and has no access to `CameraIntrinsics`/`face_scale` at all. Not threaded
+through: it is a secondary, opt-in candidate that only activates after independently
+winning a RAW holdout (per the original audit), and doing this properly would mean
+adding intrinsics access to a class that currently doesn't need it, plus updating its
+construction sites and serialization. Flagged rather than rushed.
+
+### Validation: counterfactual on the user's own recorded session
+
+The session behind the `continued 6`/`continued 8` entries (2026-08-19 11:34,
+`calibration-20260819-113400-612914.npz`) predates every fix in this log -- its
+`context["camera_intrinsics"]` reflects what the *old* code actually computed and
+used live (`face_scale` absent, implicitly 1.0; the biased 6-point-only fx=1108), so
+replaying it faithfully reproduces the old, biased distance_median_mm=444.4 exactly as
+recorded. That is correct, honest replay behaviour, not a bug: past evidence must
+reflect what actually happened, not be retroactively rewritten by later fixes.
+
+To see what today's fix would have produced *had it been active during that
+session*, recomputed it directly: reran `estimate_automatic_intrinsics` on the same
+36 raw intrinsics observations (this session predates iris recording, so
+`iris_diameter_px` is NaN throughout and `personal_face_scale` correctly returns
+`None` -- only the 11-point fix applies here, not the iris personalization), then
+re-ran `SolvePnPHeadPoseEstimator` with the resulting intrinsics against the same 123
+raw validation-stage landmark observations:
+
+```
+recorded live distance that day (old code):        444.4 mm
+recomputed with today's 11-point fix (this entry):  715.1 mm
+tape-measured true distance:                        ~680 mm
+```
+
+444mm was 35% below true; 715mm is 5% above it -- the 11-point intrinsics fix alone
+(without any iris-based face-scale correction, which this particular session has no
+data for) recovers live distance to within one measurement's worth of tape-measuring
+imprecision. A session that also has iris evidence would apply `personal_face_scale`
+on top of this and should land closer still; that combined effect has not yet been
+observed on a fresh live capture, only on this partial counterfactual.
+
+### Test coverage
+
+`tests/test_head_pose.py`: synthetic face rendered from a deliberately
+15%-larger-than-canonical model at a known true distance -- without `face_scale`,
+solved distance is biased low (confirms the error mechanism directly, not just by
+inference); with the correct `face_scale` supplied via `CameraIntrinsics`, solved
+distance recovers to the true value; `CameraIntrinsics` with no `face_scale`
+specified reproduces today's plain no-intrinsics behaviour exactly (regression guard).
+`tests/test_camera_calibration.py`: `face_scale` round-trips through
+to_dict/from_dict/the on-disk store, defaults to 1.0 for a legacy dict missing the
+key, survives `.scaled()` unchanged, changes the fingerprint, and rejects
+implausible values (0, negative, NaN, inf, and values outside the structural 0.5-2.0
+range).
+
+338 tests total (was 327 before this entry's additions) and ruff pass.
+
+### Next
+
+The live-tracking path is now personalizable but has not yet been exercised with a
+fresh capture that has *both* the 11-point intrinsics fix *and* real iris evidence
+together (this entry's validation used a session that predates iris recording, so
+only the first half of the fix could be counterfactually checked). A fresh live
+calibration + a tape-measured distance check would close that gap and is the natural
+next live-user step, not urgent to request immediately given the strong partial
+result above.
