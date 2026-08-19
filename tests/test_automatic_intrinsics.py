@@ -7,7 +7,9 @@ import pytest
 from eyetracker.calibration.automatic_intrinsics import (
     IntrinsicsObservation,
     estimate_automatic_intrinsics,
+    personal_face_scale,
 )
+from eyetracker.vision.face_model import IRIS_DIAMETER_MM
 from eyetracker.vision.head_pose import SolvePnPHeadPoseEstimator
 
 
@@ -43,6 +45,134 @@ def _synthetic_observations(noise_px: float = 0.25) -> list[IntrinsicsObservatio
                 )
             )
     return observations
+
+
+def _weak_depth_observations(
+    face_scale: float, matrix: np.ndarray, noise_px: float = 0.25, with_iris: bool = False
+) -> list[IntrinsicsObservation]:
+    """Rotation-only views at a near-constant distance -- the regime the real
+    automatic-intrinsics capture actually uses (it asks the user to "trace a
+    small circle" with their head, giving angular but not depth diversity).
+    Only +/-3mm of depth jitter, vs. +/-25mm in _synthetic_observations. See
+    test_iris_scale_is_reported_without_materially_moving_the_multiview_focal_fit
+    for what this regime does and does not make identifiable.
+
+    The synthetic iris diameter is itself projected through cv2.projectPoints
+    at the eye region's own depth (not the model origin's), the same way the
+    real landmark points are -- the eyes sit ~40mm closer to the camera than
+    the nose-tip origin MODEL_POINTS is defined relative to, and skipping that
+    offset (e.g. computing iris_px from focal*diameter/translation_z directly)
+    silently reintroduces a several-percent bias from the wrong reference
+    depth, which the real pipeline never has since it measures both quantities
+    directly from one image rather than from a formula.
+    """
+    scaled_model = SolvePnPHeadPoseEstimator.MODEL_POINTS * face_scale
+    iris_centre = (
+        np.asarray(
+            [
+                0.0,
+                SolvePnPHeadPoseEstimator.MODEL_POINTS[3:7, 1].mean(),
+                SolvePnPHeadPoseEstimator.MODEL_POINTS[3:7, 2].mean(),
+            ]
+        )
+        * face_scale
+    )
+    half_iris = IRIS_DIAMETER_MM / 2.0
+    iris_endpoints = np.asarray(
+        [iris_centre + [half_iris, 0.0, 0.0], iris_centre - [half_iris, 0.0, 0.0]]
+    )
+    observations = []
+    for row, pitch in enumerate(np.linspace(-9.0, 9.0, 5)):
+        for column, yaw in enumerate(np.linspace(-13.0, 13.0, 7)):
+            rotation = np.radians(np.asarray([pitch, yaw, 1.5 * np.sin(row + column)]))
+            distance = 590.0 + 3.0 * np.sin(row + column)
+            translation = np.asarray([55.0 * np.sin(column), 38.0 * np.cos(row), distance])
+            points, _ = cv2.projectPoints(scaled_model, rotation, translation, matrix, np.zeros(5))
+            rng = np.random.default_rng(row * 10 + column)
+            points = points.reshape(-1, 2) + rng.normal(0.0, noise_px, (len(scaled_model), 2))
+            facial_rotation, _ = cv2.Rodrigues(rotation)
+            if with_iris:
+                iris_2d, _ = cv2.projectPoints(
+                    iris_endpoints, rotation, translation, matrix, np.zeros(5)
+                )
+                iris_2d = iris_2d.reshape(-1, 2)
+                iris_px = float(np.linalg.norm(iris_2d[0] - iris_2d[1]))
+            else:
+                iris_px = float("nan")
+            observations.append(
+                IntrinsicsObservation(
+                    points,
+                    (1280, 720),
+                    yaw,
+                    pitch,
+                    np.mean(points, axis=0) / np.asarray([1280.0, 720.0]),
+                    facial_rotation,
+                    iris_px,
+                )
+            )
+    return observations
+
+
+def test_personal_face_scale_recovers_a_known_non_canonical_face_size() -> None:
+    true_matrix = np.asarray([[1400.0, 0.0, 640.0], [0.0, 1400.0, 360.0], [0.0, 0.0, 1.0]])
+    observations = _weak_depth_observations(1.15, true_matrix, noise_px=0.1, with_iris=True)
+
+    scale = personal_face_scale(observations)
+
+    assert scale is not None
+    assert scale == pytest.approx(1.15, abs=0.03)
+
+
+def test_personal_face_scale_is_none_without_iris_evidence() -> None:
+    observations = _weak_depth_observations(1.15, np.eye(3) * 1000, with_iris=False)
+    assert personal_face_scale(observations) is None
+
+
+def test_iris_scale_is_reported_without_materially_moving_the_multiview_focal_fit() -> None:
+    """Correcting an initial hypothesis: multi-view rigid-face calibration with
+    per-view free rotation AND translation turns out to identify focal length
+    correctly even when the assumed object size is wrong by 15%, as long as the
+    object's internal *shape* (relative proportions) is correct -- the scale
+    error is absorbed entirely into each view's fitted translation.z instead
+    (verified empirically here: both with and without the iris correction,
+    fx/fy land within ~1px of the true 1400, not near the naively-expected
+    1400*1.15=1610). This is *not* the mechanism behind the ~47% real-world
+    focal discrepancy measured on the user's session in docs/RESEARCH_LOG.md;
+    that gap needs a different explanation (see the corrected write-up there).
+
+    personal_face_scale is kept and applied to _fit_pinhole anyway because it
+    is independently useful: it is the same measurement that fixes the
+    confirmed, separate face-model-scale error (~12% on that session) affecting
+    every live solvePnP distance/XYZ estimate, and giving the bundle
+    adjustment a correctly-sized object makes its internally reported
+    per-view distances physically meaningful. This test exists to keep that
+    narrower, honest claim from silently regressing back into the disproven
+    "fixes focal length" one.
+    """
+    true_focal = 1400.0
+    true_matrix = np.asarray([[true_focal, 0.0, 640.0], [0.0, true_focal, 360.0], [0.0, 0.0, 1.0]])
+    true_face_scale = 1.15  # this user's face is 15% larger than the canonical model
+
+    without_iris = estimate_automatic_intrinsics(
+        _weak_depth_observations(true_face_scale, true_matrix, with_iris=False), camera_index=0
+    )
+    with_iris = estimate_automatic_intrinsics(
+        _weak_depth_observations(true_face_scale, true_matrix, with_iris=True), camera_index=0
+    )
+
+    without_iris_focal = float(
+        np.mean([without_iris.intrinsics.matrix[0, 0], without_iris.intrinsics.matrix[1, 1]])
+    )
+    with_iris_focal = float(
+        np.mean([with_iris.intrinsics.matrix[0, 0], with_iris.intrinsics.matrix[1, 1]])
+    )
+
+    assert with_iris.personal_face_scale_applied == pytest.approx(true_face_scale, abs=0.03)
+    assert without_iris.personal_face_scale_applied is None
+    # Both land close to the true focal length regardless of the iris
+    # correction -- the point of this test is that this does NOT regress.
+    assert abs(with_iris_focal - true_focal) / true_focal < 0.02
+    assert abs(without_iris_focal - true_focal) / true_focal < 0.02
 
 
 def test_multiview_face_intrinsics_recovers_stable_pinhole_model() -> None:

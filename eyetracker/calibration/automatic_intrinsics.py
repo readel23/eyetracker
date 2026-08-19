@@ -9,11 +9,24 @@ import numpy as np
 from numpy.typing import NDArray
 
 from eyetracker.camera.calibration import CameraIntrinsics
+from eyetracker.vision.face_model import IRIS_DIAMETER_MM, iris_diameter_px
 from eyetracker.vision.head_pose import (
     SolvePnPHeadPoseEstimator,
     rotation_from_facial_transformation,
 )
 from eyetracker.vision.models import VisionResult
+
+# Indices, within the 11-point LANDMARK_INDICES/MODEL_POINTS ordering, of the
+# outer and inner eye-corner pairs. Both are stable, non-silhouette anatomical
+# points (unlike the temple/cheek positions in the same 11-point set, whose
+# visible position slides across the skull surface as the head turns), so
+# their canonical separation is a meaningful physical reference length.
+_EYE_CORNER_PAIRS = ((3, 4), (5, 6))
+# A real adult head is not going to be outside roughly this range relative to
+# the canonical MediaPipe model; a computed correction outside it indicates a
+# bad measurement (poor lighting, partial occlusion, motion blur) rather than
+# real anatomy, and is discarded rather than applied.
+_PLAUSIBLE_SCALE_RANGE = (0.75, 1.35)
 
 
 def _rigid_model_points() -> NDArray[np.float64]:
@@ -27,6 +40,50 @@ def _rigid_image_points(observation: IntrinsicsObservation) -> NDArray[np.float6
     return points[SolvePnPHeadPoseEstimator.RIGID_POINT_POSITIONS]
 
 
+def personal_face_scale(observations: list[IntrinsicsObservation]) -> float | None:
+    """Estimate this user's face scale relative to the canonical model.
+
+    For any two image points, separation_px = f * size_mm / Z. Dividing an
+    eye-corner separation by the iris diameter cancels both f and Z, leaving a
+    direct estimate of this user's real eye-corner separation in millimetres,
+    with no focal length or distance assumption involved -- the same role a
+    printed checkerboard plays (a reference object of known physical size),
+    without requiring one; see docs/RESEARCH_LOG.md for the derivation and for
+    what this measurement does and does not fix (it does not materially change
+    the multi-view focal-length fit -- an earlier hypothesis that it would has
+    been corrected there -- but it does correct the model's absolute size,
+    which every live solvePnP distance/XYZ estimate depends on).
+
+    Returns ``None`` (meaning: use the unscaled canonical model, today's
+    behaviour) if too few observations carry a usable iris measurement, or if
+    the computed scale falls outside a physiologically plausible range.
+    """
+    model = SolvePnPHeadPoseEstimator.MODEL_POINTS
+    ratios: list[float] = []
+    for observation in observations:
+        if not math.isfinite(observation.iris_diameter_px) or observation.iris_diameter_px <= 0.0:
+            continue
+        px_per_mm = observation.iris_diameter_px / IRIS_DIAMETER_MM
+        points = np.asarray(observation.landmark_points_px, dtype=np.float64)
+        for first, second in _EYE_CORNER_PAIRS:
+            measured_px = float(np.linalg.norm(points[first] - points[second]))
+            model_mm = float(np.linalg.norm(model[first] - model[second]))
+            if model_mm <= 0.0:
+                continue
+            measured_mm = measured_px / px_per_mm
+            ratios.append(measured_mm / model_mm)
+    # Each usable observation contributes two ratios (outer + inner corners),
+    # so this requires roughly a dozen independent views, matching the scale
+    # of evidence the multi-view intrinsics fit itself already requires.
+    if len(ratios) < 24:
+        return None
+    scale = float(np.median(ratios))
+    lower, upper = _PLAUSIBLE_SCALE_RANGE
+    if not lower <= scale <= upper:
+        return None
+    return scale
+
+
 @dataclass(frozen=True, slots=True)
 class IntrinsicsObservation:
     landmark_points_px: NDArray[np.float64]
@@ -35,6 +92,10 @@ class IntrinsicsObservation:
     pitch_deg: float
     face_center_normalized: NDArray[np.float64]
     facial_rotation_matrix: NDArray[np.float64] | None = None
+    # NaN (not simply absent/None, to keep this a plain float column in the
+    # serialized numeric run store) for observations captured before this
+    # field existed, or where the iris was not detected in that frame.
+    iris_diameter_px: float = math.nan
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +116,10 @@ class AutomaticIntrinsicsEstimate:
     yaw_coverage_deg: float
     pitch_coverage_deg: float
     confidence: float
+    # None means the canonical (unscaled) face model was used because too few
+    # views carried a usable iris measurement, or the computed scale fell
+    # outside the plausible physiological range; see personal_face_scale().
+    personal_face_scale_applied: float | None = None
 
 
 class AutomaticIntrinsicsSession:
@@ -151,6 +216,7 @@ class AutomaticIntrinsicsSession:
         if points.shape != (len(indices), 2) or not np.all(np.isfinite(points)):
             return
         center = np.mean(points, axis=0) / np.asarray([width, height], dtype=np.float64)
+        iris_px = iris_diameter_px(result.face.landmarks_pixels)
         observation = IntrinsicsObservation(
             points.copy(),
             (int(width), int(height)),
@@ -158,6 +224,7 @@ class AutomaticIntrinsicsSession:
             float(result.head_pose.pitch),
             center,
             rotation_from_facial_transformation(result.face.transformation_matrix),
+            iris_px if iris_px is not None else math.nan,
         )
         if self.observations:
             previous = self.observations[-1]
@@ -203,10 +270,26 @@ class _IntrinsicsFit:
 
 
 def _fit_pinhole(
-    observations: list[IntrinsicsObservation], image_size: tuple[int, int]
+    observations: list[IntrinsicsObservation],
+    image_size: tuple[int, int],
+    object_scale: float = 1.0,
 ) -> _IntrinsicsFit:
     width, height = image_size
-    object_points = [_rigid_model_points().astype(np.float32).copy() for _ in observations]
+    # A face's true size is generally not the canonical model's. Scaling the
+    # object points to this user's own measured size (personal_face_scale)
+    # does NOT materially change the fitted focal length -- multi-view
+    # calibration with free per-view rotation/translation identifies focal
+    # length from the object's internal *shape*, independent of its absolute
+    # scale, and absorbs a uniform scale error entirely into each view's
+    # fitted translation.z instead (verified empirically; see the
+    # corresponding test and docs/RESEARCH_LOG.md, which also corrects an
+    # earlier, wrong hypothesis that this fixes a focal-length ambiguity).
+    # It is applied anyway because it independently corrects the confirmed,
+    # separate face-model-scale error that biases every reported per-view
+    # distance and, more importantly, every live solvePnP XYZ estimate in
+    # head_pose.py once personalized there too.
+    scaled_model = _rigid_model_points() * float(object_scale)
+    object_points = [scaled_model.astype(np.float32).copy() for _ in observations]
     image_points = [_rigid_image_points(item).astype(np.float32) for item in observations]
     focal = float(max(width, height))
     initial = np.asarray(
@@ -346,7 +429,14 @@ def estimate_automatic_intrinsics(
             f"not only rotate it (coverage X {center_coverage[0]:.1%}/4%, "
             f"Y {center_coverage[1]:.1%}/3%)"
         )
-    initial_fit = _fit_pinhole(observations, image_size)
+    # Computed once, from the full observation set, before outlier rejection:
+    # the scale estimate is already a robust median over dozens of ratios and
+    # does not need the reprojection-based `kept` filter, and using one
+    # consistent value across the initial/kept/split fits below keeps them
+    # comparable to each other.
+    face_scale = personal_face_scale(observations)
+    object_scale = face_scale if face_scale is not None else 1.0
+    initial_fit = _fit_pinhole(observations, image_size, object_scale)
     median = float(np.median(initial_fit.per_view_errors))
     mad = float(np.median(np.abs(initial_fit.per_view_errors - median))) * 1.4826
     limit = max(2.5, median + 3.5 * max(mad, 0.1))
@@ -357,8 +447,8 @@ def estimate_automatic_intrinsics(
     ]
     if len(kept) < 20:
         raise ValueError("too many rigid-face views failed the intrinsics reprojection check")
-    fit = _fit_pinhole(kept, image_size)
-    splits = [_fit_pinhole(kept[offset::2], image_size) for offset in (0, 1)]
+    fit = _fit_pinhole(kept, image_size, object_scale)
+    splits = [_fit_pinhole(kept[offset::2], image_size, object_scale) for offset in (0, 1)]
     cross_errors = np.concatenate(
         (
             _pose_diagnostics(kept[1::2], splits[0].matrix)[0],
@@ -468,4 +558,5 @@ def estimate_automatic_intrinsics(
         float(coverage[0]),
         float(coverage[1]),
         confidence,
+        face_scale,
     )

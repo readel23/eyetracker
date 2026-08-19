@@ -857,3 +857,132 @@ above is independently well-evidenced and would itself explain growing,
 pose-correlated error, it is the higher-priority lead; the sign-convention question
 is secondary and can be revisited if the checkerboard-intrinsics workaround does
 not resolve the directional symptom too.
+
+## 2026-08-19 (continued 7) — iris-anchored personal face scale, and a corrected identifiability claim
+
+User correctly rejected the checkerboard-calibration recommendation from the previous
+entry: OpenGaze targets ordinary users on arbitrary cameras/monitors, and a solution
+that requires printing and calibrating a physical target is architecturally wrong for
+that audience, however well it would work for one person's one setup. This redirected
+the work toward a checkerboard-free metric anchor.
+
+### The iris as a built-in calibration target
+
+Every user's iris has a horizontal visible diameter of about 11.7mm with a population
+SD near 0.4mm (~3.5%), far tighter than interpupillary distance or overall face size
+(~10%+), and largely invariant to age/sex/ethnicity in adults -- a physical reference
+of known size every user already has, playing the same role a checkerboard square
+does. The identifiability trick: any two image points separate by
+`p_px = f * size_mm / Z`; dividing an eye-corner separation by the iris diameter
+cancels both `f` and `Z`, recovering this user's true facial dimensions in
+millimetres from one frame, with neither focal length nor distance assumed.
+
+MediaPipe already returns iris landmarks (indices 468-477) whenever the refined face
+mesh is requested (already the case here -- `calibration/features.py` already indexes
+them for the gaze-mapper's eye-openness cues), but the pipeline previously used only
+their centre, never their diameter.
+
+### Validated live, then a real measurement artifact caught and fixed
+
+Built `scripts/measure_iris_scale.py` (read-only diagnostic, no images saved/sent) and
+had the user run it. First result: **outer eye corners measured 0.927x the canonical
+model, inner eye corners 0.840x** -- these should agree if it were a pure uniform
+scale error, and they don't, which is itself informative (some combination of real
+shape/proportion difference and per-landmark MediaPipe placement bias, not resolved
+further here). Combined (median of the two): **0.884x** face-model scale error.
+
+More importantly, comparing the iris-anchored focal length (using a tape-measured
+680mm true distance: **1605px implied**) against the automatic multi-view estimate
+(**~1069-1108px**, depending on principal-point handling) showed a **~47% gap**,
+far larger than the ~12% face-scale error could explain on its own. This was
+initially (wrongly) attributed to a textbook focal-length/object-scale ambiguity in
+`automatic_intrinsics.py`'s rotation-only "trace a small circle" capture protocol --
+see the correction below.
+
+### Implemented: `personal_face_scale()` and its integration
+
+Added `vision/face_model.py:iris_diameter_px()` (shared, tested utility: mean of both
+eyes' major-axis iris diameter in pixels; the iris projects to an ellipse under gaze
+rotation but its major axis stays true regardless of gaze direction) and
+`IRIS_DIAMETER_MM = 11.7`. Extended `IntrinsicsObservation` with an `iris_diameter_px`
+field (NaN-defaulted, so every existing caller/serialized bundle stays valid without
+change) and `AutomaticIntrinsicsSession.update()` to measure it live alongside the
+already-captured rigid landmarks. Added `automatic_intrinsics.py:personal_face_scale()`:
+robustly (median over >=24 ratios, i.e. >=12 observations) estimates this user's face
+scale from the same eye-corner/iris ratio, rejecting (returning `None`, meaning "use
+the unscaled canonical model" -- today's behaviour) if there is too little evidence or
+the result falls outside a physiologically plausible 0.75-1.35x range. `_fit_pinhole`
+now accepts an `object_scale` parameter and `estimate_automatic_intrinsics` supplies
+`personal_face_scale(observations)` to it. Schema bumped to `CALIBRATION_RUN_VERSION
+= 16` (adds `intrinsics_iris_diameter_px`); the regression-replay path
+(`evaluation/regression.py`) reads it with a NaN-array fallback for pre-v16 bundles, so
+old recordings replay unchanged (verified against the user's real pre-v16 session).
+
+### Test-driven correction: the focal-length-ambiguity hypothesis was wrong
+
+Writing a test to *prove* personal_face_scale fixes the automatic intrinsics' focal
+length (using a synthetic "weak depth variation" scene modelled on the real "trace a
+small circle" protocol: rotation diversity, near-constant distance) instead
+**disproved the hypothesis**: `cv2.calibrateCameraExtended`, given a *wrong* object
+scale (assumed 1.0x when the true generating scale was 1.15x), still recovered the
+correct shared focal length to within ~1px of ground truth -- not the ~1610px a pure
+scale/depth ambiguity would predict. Tested down to literally zero lateral-translation
+and zero depth variation (pure rotation about a fixed point): same result.
+
+The reason, worked through by hand and confirmed empirically: `calibrateCamera` fits
+one *shared* focal length across views but *free* rotation and translation *per
+view*. A uniform object-scale error is fully absorbable into each view's fitted
+`translation.z` alone, with rotation unaffected (rotation is scale-invariant) --
+focal length itself is identified from the object's internal *shape* (relative
+proportions across differently-rotated views), which personal_face_scale leaves
+correct even when it doesn't know the *absolute* scale. The classic monocular
+scale/distance ambiguity is real for a *single* view (or for solvePnP against an
+already-fixed, externally-supplied focal length, which is exactly how the *live*
+`head_pose.py` distance readout works) -- but not for this specific multi-view
+bundle-adjustment formulation with free per-view pose.
+
+Corrected the code comments, docstrings, and the test itself (renamed and
+rewritten to assert the *actual*, narrower, still-valuable claim: personal_face_scale
+does not regress the focal-length fit, and is retained because it fixes something
+else) rather than leave a disproven claim standing in committed code -- catching and
+reversing your own hypothesis when the evidence disagrees is exactly the discipline
+this whole log is supposed to enforce, including on entries written earlier in the
+same session.
+
+### What is and isn't fixed, honestly
+
+**Fixed and validated**: `personal_face_scale()` correctly recovers a known synthetic
+scale (1.15x recovered as 1.15 +/- 0.03, once the test's own synthetic iris projection
+bug -- computing iris size from the model origin's depth instead of the eye region's
+own ~40mm-closer depth -- was found and corrected; a good example of why a supporting
+calculation needs the same skepticism as the thing it's testing). This is a real,
+useful correction to the *object model itself*, which feeds `_fit_pinhole`'s reported
+per-view distances and, if applied there too (not yet done), the always-running live
+`head_pose.py` solvePnP distance/XYZ that Findings from continued-6 confirmed is
+wrong on this user's session (444mm vs ~600-680mm true).
+
+**Not fixed, and no longer attributed to the mechanism first suspected**: the ~47%
+automatic-focal-length gap against the iris-anchored value. Given the corrected
+understanding above, this is not a rotation-only identifiability problem. Remaining
+candidates, none yet investigated: genuine MediaPipe landmark placement noise/bias
+(non-Gaussian, per-point systematic, not simply averaged out by more views -- some
+support for this from the outer- vs inner-eye-corner disagreement, 0.927x vs 0.840x,
+noted above), insufficient real angular/shape diversity actually achieved in that
+specific capture despite passing its own coverage gates, or an error in the
+tape-measured 680mm / iris-implied-1605px side of the comparison itself (it depends on
+only one manual measurement). This needs its own dedicated investigation before acting
+on it further.
+
+### Next steps flagged, not yet done
+
+- Apply `personal_face_scale` (or a version of it) to the **live** `head_pose.py`
+  `MODEL_POINTS`, not just the one-time `automatic_intrinsics.py` fit -- this is where
+  the confirmed real distance/XYZ error actually lives during tracking. Larger blast
+  radius (every frame, real-time), deserves separate, careful validation.
+- Investigate the outer/inner eye-corner disagreement (0.927x vs 0.840x) directly --
+  shape mismatch vs. landmark-placement bias have different implications and different
+  fixes.
+- Re-run `measure_iris_scale.py` on a fresh capture to see whether the corrected
+  automatic intrinsics (principal point fixed, personal_face_scale applied) narrows the
+  47% focal gap at all, now that both are actually independent pieces of evidence
+  rather than the same suspected mechanism.

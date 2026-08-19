@@ -980,6 +980,15 @@ def _automatic_intrinsics_replay(
         or rotation_present.shape != (count,)
     ):
         return {"available": False, "reason": "automatic-intrinsics arrays are inconsistent"}
+    # Runs recorded before schema v16 have no iris measurement at all; treat
+    # every observation as "not measured" (NaN) rather than rejecting the run,
+    # exactly as personal_face_scale() already handles a per-observation NaN.
+    if "intrinsics_iris_diameter_px" in archive.files:
+        iris = np.asarray(archive["intrinsics_iris_diameter_px"], dtype=np.float64)
+        if iris.shape != (count,):
+            return {"available": False, "reason": "automatic-intrinsics arrays are inconsistent"}
+    else:
+        iris = np.full(count, np.nan, dtype=np.float64)
     observations = [
         IntrinsicsObservation(
             points[index],
@@ -988,6 +997,7 @@ def _automatic_intrinsics_replay(
             float(poses[index, 1]),
             centers[index],
             rotations[index] if rotation_present[index] else None,
+            float(iris[index]),
         )
         for index in range(count)
     ]
@@ -1544,6 +1554,7 @@ def evaluate_recorded_run(path: Path, *, refit_current: bool = True) -> dict[str
                 "intrinsics_face_centers_normalized",
                 "intrinsics_facial_rotation_matrices",
                 "intrinsics_facial_rotation_present",
+                "intrinsics_iris_diameter_px",
             ):
                 if key in archive.files:
                     fingerprint_arrays[key] = np.asarray(archive[key])

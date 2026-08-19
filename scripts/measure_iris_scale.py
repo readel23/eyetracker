@@ -48,16 +48,12 @@ import time
 
 import numpy as np
 
-from eyetracker.calibration.features import LEFT_IRIS, RIGHT_IRIS
 from eyetracker.camera.camera_manager import CameraManager
 from eyetracker.config import CameraConfig, VisionConfig
 from eyetracker.vision.face_landmarks import MediaPipeFaceLandmarker
+from eyetracker.vision.face_model import IRIS_DIAMETER_MM
+from eyetracker.vision.face_model import iris_diameter_px as _mean_iris_diameter_px
 from eyetracker.vision.head_pose import SolvePnPHeadPoseEstimator
-
-# Horizontal visible iris diameter. Population mean ~11.7 mm, SD ~0.4 mm; this
-# is a biometric constant, not a tuning parameter, and is the single assumption
-# this measurement rests on.
-IRIS_DIAMETER_MM = 11.7
 
 # Landmark pairs whose canonical separation is read from the head-pose model, so
 # the comparison always reflects the model the pipeline actually uses. Silhouette
@@ -69,27 +65,6 @@ _LANDMARK_PAIRS = {
     "temples (silhouette)": (127, 356, 7, 8, True),
     "cheek/ear (silhouette)": (234, 454, 9, 10, True),
 }
-
-
-def _iris_diameter_px(landmarks: np.ndarray, indices: np.ndarray) -> float | None:
-    """Return the iris major-axis length in pixels, or None if unusable.
-
-    The iris is a circle in 3D, so it projects to an ellipse whose major axis
-    stays equal to the true diameter regardless of how far the eye has rotated;
-    only the minor axis foreshortens. Taking the larger of the two cardinal
-    chords therefore stays stable across gaze direction.
-    """
-    points = landmarks[indices, :2]
-    centre, perimeter = points[0], points[1:]
-    if len(perimeter) != 4:
-        return None
-    horizontal = float(np.linalg.norm(perimeter[0] - perimeter[2]))
-    vertical = float(np.linalg.norm(perimeter[1] - perimeter[3]))
-    radii = np.linalg.norm(perimeter - centre, axis=1)
-    # Guard against a degenerate or mis-ordered landmark set.
-    if not np.all(np.isfinite(radii)) or float(np.min(radii)) <= 0.5:
-        return None
-    return max(horizontal, vertical)
 
 
 def main() -> None:
@@ -145,18 +120,16 @@ def main() -> None:
             height, width = frame.image_bgr.shape[:2]
             frame_size = (width, height)
             landmarks = face.landmarks_pixels
-            if landmarks.shape[0] <= int(RIGHT_IRIS.max()):
-                print(
-                    f"\nThis landmark model returns only {landmarks.shape[0]} points and does "
-                    "not include the iris refinement; this measurement needs it."
-                )
-                return
-
-            left = _iris_diameter_px(landmarks, LEFT_IRIS)
-            right = _iris_diameter_px(landmarks, RIGHT_IRIS)
-            if left is None or right is None:
+            mean_iris = _mean_iris_diameter_px(landmarks)
+            if mean_iris is None:
+                if landmarks.shape[0] <= 477:
+                    print(
+                        f"\nThis landmark model returns only {landmarks.shape[0]} points and "
+                        "does not include the iris refinement; this measurement needs it."
+                    )
+                    return
                 continue
-            iris_px.append(0.5 * (left + right))
+            iris_px.append(mean_iris)
             for name, (first, second, _, _, _) in _LANDMARK_PAIRS.items():
                 pair_px[name].append(
                     float(np.linalg.norm(landmarks[first, :2] - landmarks[second, :2]))

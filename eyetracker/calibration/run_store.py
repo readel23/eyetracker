@@ -27,7 +27,7 @@ from eyetracker.gaze.ray_corrector import RayCorrector
 from eyetracker.screen.geometry import MonitorGeometry
 from eyetracker.vision.head_pose import HeadPoseEvidence, SolvePnPHeadPoseEstimator
 
-CALIBRATION_RUN_VERSION = 15
+CALIBRATION_RUN_VERSION = 16
 
 
 def _default_run_directory() -> Path:
@@ -92,6 +92,7 @@ def _intrinsics_observation_payload(
     centers = np.full((count, 2), np.nan, dtype=np.float64)
     rotations = np.full((count, 3, 3), np.nan, dtype=np.float64)
     rotation_present = np.zeros(count, dtype=np.bool_)
+    iris_diameters = np.full(count, np.nan, dtype=np.float64)
     for index, item in enumerate(items):
         item_points = np.asarray(item.landmark_points_px, dtype=np.float64)
         item_center = np.asarray(item.face_center_normalized, dtype=np.float64)
@@ -107,6 +108,7 @@ def _intrinsics_observation_payload(
                 raise ValueError("automatic intrinsics observation has invalid facial rotation")
             rotations[index] = rotation
             rotation_present[index] = True
+        iris_diameters[index] = item.iris_diameter_px
     return {
         "intrinsics_landmark_points_px": points,
         "intrinsics_frame_sizes_px": sizes,
@@ -114,6 +116,10 @@ def _intrinsics_observation_payload(
         "intrinsics_face_centers_normalized": centers,
         "intrinsics_facial_rotation_matrices": rotations,
         "intrinsics_facial_rotation_present": rotation_present,
+        # NaN for runs recorded before this field existed, or frames where the
+        # iris was not detected -- personal_face_scale() already treats NaN as
+        # "no measurement" and falls back to the unscaled canonical model.
+        "intrinsics_iris_diameter_px": iris_diameters,
     }
 
 
