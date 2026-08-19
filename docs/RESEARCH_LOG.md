@@ -742,3 +742,118 @@ between what `_finish_automatic_extrinsics` actually passed live and what the
 replay reconstructs (e.g. `screen_anchor_samples` provenance), not premature
 acceptance. Not fully isolated; same conclusion applies -- resolve with a fresh
 live run rather than more tracing.
+
+## 2026-08-19 (continued 6) — user's fresh live session surfaces a likely-primary root cause: intrinsics confidence is computed but never gates acceptance
+
+User ran one full fresh calibration + two 25-point benchmarks (normal, non-strained
+usage: `calibration-20260819-113400-612914.npz`, `benchmark-20260819-113637-550923.npz`,
+`benchmark-20260819-113747-329193.npz`) and reported two concrete, independently
+verifiable symptoms: (1) live distance reads ~450mm when the true physical distance
+is ~600mm, and (2) tilting/turning the head sends the gaze point flying a long way in
+what looks like the *opposite* direction, on both axes (up->down, down->up,
+left->right, right->left).
+
+### Confirmed: distance is genuinely wrong, and the correction overshoots
+
+`evaluate_recorded_run`'s `head_pose_reprojection` on the fresh calibration:
+`distance_median_mm: 444.4`, with `median_rms_px: 0.51` / `p95: 0.81` for the rigid
+6-point solvePnP subset -- i.e. the *solve itself* is excellent (sub-pixel
+reprojection), which is the textbook signature of a precise-but-biased monocular
+scale: solvePnP fits the assumed 3D face/eye model (fixed anthropometric constants,
+`vision/face_model.py:12-15`) tightly to the image, but if that assumed model is
+smaller than this user's real face, the fitted distance comes out proportionally
+smaller than true. 444/600 ~= 0.74, i.e. this user's real face/eye geometry is
+roughly 1.35x the canonical model's assumed scale -- large but within plausible
+human variation, and a very concrete, real-world confirmation of the eye-anchor-
+personalization concern raised in the original audit (priority-ranking item 3).
+
+The `camera_origin_scale` fitted to compensate this (1.638, shown in the 3D scene)
+overshoots past the ~1.35x actually needed, landing the "corrected" distance at
+798mm -- *further* from the true 600mm than the uncorrected 444mm was, in the
+opposite direction. The scale-fitting itself is riding on the same corrupted
+intrinsics described next, which plausibly explains the overshoot.
+
+### Root cause candidate: `recorded_camera_geometry` shows a 312mm disagreement, and `automatic_intrinsics_replay` shows why
+
+```
+recorded_camera_geometry.anchor_disagreement_mm: 312.6   (!)
+automatic_intrinsics_replay: {
+  confidence: 0.155,
+  matrix: fx=1069.4, fy=1019.9, cx=650.2, cy=293.0,   (image is 1280x720; cy should sit near 360)
+  principal_point_uncertainty_px: 16.99,
+  rotation_agreement_median_deg: 3.94, p95: 5.21,
+  accepted: true
+}
+```
+
+The user's manually-measured camera mount position disagrees with the gaze-derived
+free-XYZ candidate by 312.6mm -- a large, easy-to-notice red flag on its own. The
+automatic intrinsics matrix's principal point (`cy=293.0`) sits 67px off the
+geometric image center (360) for a 1280x720 frame, with the fit's own reported
+`principal_point_uncertainty_px` at 17px -- i.e. the fit does not tightly constrain
+where the optical center actually is, yet this was accepted.
+
+Traced why: read `automatic_intrinsics.py`'s acceptance path in full
+(lines 372-405). Every individual hard gate is generous relative to what actually
+happened here -- `principal_point_uncertainty_px` must exceed `0.06 * hypot(w,h)`
+(~88px for 1280x720) to reject; 17px is nowhere close. `rotation_median`/`rotation_p95`
+must exceed 25/45 degrees to reject; 3.94/5.21 is nowhere close.
+`focal_uncertainty_relative` must exceed 15% to reject; 3.6% is nowhere close. All
+of these pass comfortably. **But there is no equivalent of
+`camera_extrinsics.py`'s `MIN_AUTOMATIC_EXTRINSICS_CONFIDENCE = 0.40` gate in
+automatic_intrinsics.py at all** -- the continuous `confidence` score (0.155,
+computed by multiplying several exponential penalty terms together, a materially
+stricter combined bar than any single hard gate) is computed, stored, and surfaced
+in the 3D-scene diagnostic text, but **nothing in the code path ever checks it
+against a threshold and rejects on it**. This is a real, confirmed asymmetry with
+the extrinsics solver's design, and the direct explanation for why a demonstrably
+biased (25% distance error) result was silently accepted as this session's active
+geometry.
+
+Deliberately not fixed by picking an arbitrary confidence cutoff right now: the
+project's own rule against unvalidated magic numbers applies here as much as
+anywhere, and this is a sample size of one camera/session -- inventing a threshold
+without evidence for where it should sit would repeat the exact mistake the
+project's rules warn against (see `bias_model.py`'s 180->450px history in Finding 5).
+Flagged as a confirmed design gap; the practical, immediate, evidence-independent
+recommendation given to the user instead was to use the printed-checkerboard path
+(`scripts/calibrate_camera.py`), which does not depend on this automatic estimate
+at all and is exactly what the project's own README already recommends "for lenses
+with observable distortion" or otherwise-uncertain automatic optics.
+
+### Pose-dependent bias: confirmed real and large, exact sign-flip mechanism not proven
+
+Analyzed the pose-benchmark guided-motion frames (`pose_*` arrays in the fresh
+calibration bundle -- distinct from `training_*`; this session's manually-measured
+mount meant "natural calibration motion was sufficient" and skipped the dedicated
+`training_geometry_motion_steps`-labelled parallax stage, so this was the only
+available pose-labelled data) by projecting the RAW and corrected rays for each
+labelled step (`center`, `left`, `right`, `up`, `down`, `shift-*`, `near`, `far`)
+and comparing against the known fixed target (screen center) each step was captured
+against:
+
+- Horizontal: `left` (yaw +6.3 deg) -> corrected error_x = +57.3px; `right` (yaw
+  -6.8 deg) -> corrected error_x = -43.6px. Error and yaw share sign consistently
+  across both available conditions -- a real, non-trivial (tens-of-px) systematic
+  relationship, not noise.
+- Vertical: corrected error_y is negative (biased toward predicting *above* the
+  true target) for nearly every step regardless of label, including `down` motion
+  (-26.5px) -- not a simple "leaks toward the physical motion direction" pattern.
+  `up` motion shows by far the largest deviation (-95.6px, 2-4x the general level),
+  i.e. a large *additional* bias specific to upward head tilt on top of a general
+  vertical offset present almost everywhere.
+
+This confirms the user's report is real and large (tens to ~95px), not placebo or a
+different/wrong model being shown, and is large enough to plausibly be what reads
+as the gaze point "flying a long way." It does **not** cleanly confirm a single
+sign-inversion bug -- the vertical pattern in particular looks more like a general
+offset (plausibly downstream of the same distance/intrinsics error above, since a
+wrong absolute scale shifts predictions systematically) plus a separate, larger,
+asymmetric leakage specific to upward tilt, than a clean opposite-direction flip.
+The exact yaw sign convention (does positive yaw correspond to the user's left or
+right) was not resolved, so "opposite direction" as literally described could not
+be either confirmed or ruled out from this data alone. Given the intrinsics finding
+above is independently well-evidenced and would itself explain growing,
+pose-correlated error, it is the higher-priority lead; the sign-convention question
+is secondary and can be revisited if the checkerboard-intrinsics workaround does
+not resolve the directional symptom too.
