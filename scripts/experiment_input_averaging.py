@@ -30,6 +30,7 @@ import argparse
 import sys
 import time
 
+import cv2
 import numpy as np
 
 from eyetracker.camera.camera_manager import CameraManager
@@ -48,6 +49,32 @@ def _angular_deg(vectors: np.ndarray, ref: np.ndarray) -> np.ndarray:
 
 def _p90(x: np.ndarray) -> float:
     return float(np.percentile(x, 90)) if len(x) else float("nan")
+
+
+def _normalize_mean_brightness(crop: np.ndarray, reference_mean: float) -> np.ndarray:
+    """Rescale a crop so its own mean pixel intensity matches a fixed reference.
+
+    Directly cancels a slow overall brightness drift (the kind an auto-exposure
+    or auto-gain control loop would produce) without touching relative contrast.
+    """
+    current_mean = float(crop.mean())
+    if current_mean < 1e-6:
+        return crop
+    return np.clip(crop * (reference_mean / current_mean), 0, 255)
+
+
+def _normalize_clahe(crop: np.ndarray, _reference_mean: float) -> np.ndarray:
+    """Contrast-limited adaptive histogram equalization on the luminance channel.
+
+    A more aggressive local-contrast normalization than a single global scale
+    factor; tests whether finer photometric variation (not just overall
+    brightness) is what the model is sensitive to.
+    """
+    lab = cv2.cvtColor(crop.astype(np.uint8), cv2.COLOR_BGR2LAB)
+    channels = list(cv2.split(lab))
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    channels[0] = clahe.apply(channels[0])
+    return cv2.cvtColor(cv2.merge(channels), cv2.COLOR_LAB2BGR).astype(np.float64)
 
 
 def main() -> None:
@@ -157,6 +184,28 @@ def main() -> None:
                 f"  K={k}  (~{added_lag_ms:4.0f}ms added lag @30fps):  "
                 f"P90 angular jitter = {_p90(jitter_deg):.3f} deg  (n={len(vectors)})"
             )
+
+        # Same captured frames, no temporal averaging (K=1 always): does
+        # cancelling per-frame brightness/contrast variation before inference
+        # help more than averaging did? Tests the AGC/AE-hunting hypothesis
+        # from a different angle (see docs/RESEARCH_LOG.md Finding 9).
+        print("\nPer-frame photometric normalization (no temporal window, K=1):\n")
+        reference_mean = float(np.mean([crop.mean() for crop in normalized_crops]))
+        variants: list[tuple[str, object]] = [
+            ("raw (no normalization)", lambda crop, _ref: crop),
+            ("mean-brightness normalized", _normalize_mean_brightness),
+            ("CLAHE contrast normalized", _normalize_clahe),
+        ]
+        for name, transform in variants:
+            vectors = []
+            for crop in normalized_crops:
+                processed = transform(crop, reference_mean).astype(np.uint8)
+                pitch_rad, yaw_rad, _ = gaze_estimator.infer_normalized_angles(processed)
+                vectors.append(gaze_angles_to_vector(pitch_rad, yaw_rad))
+            vectors = np.asarray(vectors)
+            center = np.median(vectors, axis=0)
+            jitter_deg = _angular_deg(vectors, center)
+            print(f"  {name:32s}P90 angular jitter = {_p90(jitter_deg):.3f} deg")
     finally:
         gaze_estimator.close()
 
