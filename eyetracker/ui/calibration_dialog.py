@@ -150,7 +150,18 @@ class CalibrationDialog(QDialog):
         self.calibration = CalibrationSession(
             dense_calibration_targets(monitor),
             settle_seconds=0.90,
-            collect_seconds=0.45,
+            # Doubled from 0.45s: offline analysis of recorded live-camera data
+            # (docs/RESEARCH_LOG.md, Finding 9) found the RAW gaze angle's noise
+            # is temporally correlated over ~250-300ms, not independent, so a
+            # 450ms collection window under-benefits from averaging -- P90
+            # aggregate dispersion kept falling well past 450ms in the offline
+            # test (~30px at 450ms vs ~22px at 1000ms on the one session
+            # measured). 0.90s trades a moderate per-target time increase for
+            # most of that available reduction before diminishing returns set
+            # in further out. Needs end-to-end validation via a fresh
+            # calibration + benchmarks.regression_suite comparison, not just
+            # this jitter proxy, before treating the improvement as proven.
+            collect_seconds=0.90,
             min_samples_per_target=12,
         )
         self._selected_model_name: str | None = None

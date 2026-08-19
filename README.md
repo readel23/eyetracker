@@ -64,7 +64,7 @@ camera frames are overwritten to prioritize latency.
   camera/bias solve. Monocular face distance remains explicitly labelled estimated until
   checkerboard intrinsics are available;
 - 25-point spiral personal calibration with blink/quality rejection, 0.90 seconds of visible
-  aiming and 0.45 seconds of collection per target. Its outer ring sits at 4% rather than 8%, so
+  aiming and 0.90 seconds of collection per target. Its outer ring sits at 4% rather than 8%, so
   taskbar/menu and side-icon regions are calibrated directly;
 - one seven-point model-selection validation and one final report-only test; inconsistent
   fixations can still be remeasured, but the normal path does not add adaptive target passes;
@@ -244,7 +244,9 @@ with `OPENGAZE_CAMERA_CALIBRATION`.
    overshoot instead of requiring an exact angle. Direction changes happen under the same target. On translation stages,
    move your whole head without turning it; these frames teach translation compensation and provide
    camera-position parallax. A final nine-point report-only test follows all tuning. Nominal total
-   time is about 85-110 seconds when the requested head motions are completed promptly. The
+   time is about 95-125 seconds (the 25-point stage's collection window was doubled to 0.90s per
+   target, see docs/RESEARCH_LOG.md Finding 9) when the requested head motions are completed
+   promptly. The
    moving-target stage is intentionally not used because target motion and
    personal eye-response delay can introduce uncertain labels.
    After physical-ray stabilization, the screen mapper is selected again on the independent
