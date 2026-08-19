@@ -620,3 +620,43 @@ Practical implications:
 - Camera-level exposure lock remains untested on this hardware and would be the
   cleanest confirmation if a camera/driver with accessible manual exposure becomes
   available.
+
+### Photometric-normalization test: negative result that narrows the mechanism further
+
+Extended the same script to test, on the same live session's K=1 crops (no temporal
+window): raw vs. mean-brightness-normalized vs. CLAHE contrast-normalized, before
+inference.
+
+```
+raw (no normalization):        P90 = 0.829 deg
+mean-brightness normalized:    P90 = 0.812 deg   (~2%, within run-to-run noise)
+CLAHE contrast normalized:     P90 = 0.953 deg   (worse, +15%)
+```
+
+Simple global brightness normalization barely moved the needle, and CLAHE (a local
+*contrast/detail enhancer*) made jitter measurably worse. This argues against plain
+AGC/AE-style overall brightness drift as the mechanism (a real brightness-gain
+artifact should have been substantially removed by mean-brightness normalization)
+and toward **per-pixel sensor or video-compression noise/texture** that a contrast
+enhancer amplifies rather than removes. This is also consistent with the ~250-300ms
+autocorrelation timescale, since many consumer webcams apply their own onboard
+temporal noise-reduction/enhancement processing with a similar trailing time
+constant, independent of AE/AGC.
+
+Also directly answers a question raised during this experiment: **is the jitter
+caused by facial expression ("mimic") micro-movements rather than sensor noise?**
+No -- this is already excluded by the same logic as Finding 8's physiological-cause
+result. A static photograph has zero capacity for expression, eyelid, or any other
+live-face dynamic, yet reproduced live-eye jitter almost exactly. Any hypothesis
+requiring live facial motion of any kind (ocular or muscular) is ruled out by that
+result, not only the microsaccade-specific version of it.
+
+### Pausing live-camera experiments
+
+Three live captures in a row is a real cost to ask of a person (eye strain from
+sustained unblinking fixation) for diminishing marginal insight. Pausing the
+live-camera experimental track here; remaining candidates (sensor noise
+characterization, onboard camera temporal-processing detection, exposure lock on
+different hardware) are lower urgency than continuing architecture-level code work
+that does not require a live session. Revisit only for a specific, high-value,
+single-capture test.
