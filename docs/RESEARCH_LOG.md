@@ -660,3 +660,35 @@ characterization, onboard camera temporal-processing detection, exposure lock on
 different hardware) are lower urgency than continuing architecture-level code work
 that does not require a live session. Revisit only for a specific, high-value,
 single-capture test.
+
+## 2026-08-19 (continued 4) — correcting an earlier overstatement about the "duplicate" pose correction
+
+Switched to architecture-level code work per the above. Finding 5.1 (from the
+calibration-zoo audit) characterized `PoseConsistentRayCorrector` (ray-space) and
+`HeadPoseCompensatedCalibrationModel` (screen-space) as solving "the same problem
+twice, simultaneously." Having now read both files in full
+(`gaze/pose_consistency.py`, `calibration/pose_model.py`), that framing overstates it:
+
+- `PoseConsistentRayCorrector.fit_from_frames` fits a piecewise-linear correction of
+  the *raw camera-space angle* against the residual between the geometrically
+  expected direction-to-known-center-target and the actual RAW direction
+  (`pose_consistency.py:190-199`) -- it operates purely pre-screen-mapping.
+- `HeadPoseCompensatedCalibrationModel.fit_from_frames` explicitly fits against
+  `expected - base_model.predict(features)` (`pose_model.py:108,121`) -- i.e. the
+  residual *after* the already-fitted screen-space model, which itself already
+  reflects whatever the ray-space corrector did upstream (the feature vector it
+  predicts from was produced post-correction). This is a residual-of-residual
+  relationship, not two independent fits of the same signal.
+
+This is a materially different, more defensible design than blind duplication, and
+removing either without a real comparative test would be acting on an inaccurate
+premise. The real, still-valid concern is different and narrower: both stages are
+regularized fits on the same short guided-motion capture (a few dozen samples across
+left/right/up/down/shift-*/near/far poses, collected in well under a minute) --
+stacking two independently-regularized fits on that little, and now known to be
+temporally-correlated (Finding 9), data increases variance/overfit risk to that
+specific session's noise, which is a plausible contributor to the 2.2x run-to-run
+instability in Finding 1. That is a testable claim (compare single-corrector vs.
+both-correctors accuracy across several independent recorded sessions), not
+something to resolve by removing code on priors. Left for a dedicated follow-up
+with real comparative data rather than acted on now.
