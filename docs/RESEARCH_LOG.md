@@ -520,3 +520,38 @@ stand instead of hand-held -- would remove the need for the local-window correct
 and is worth doing before treating this finding as fully closed, though the
 qualitative conclusion (no meaningful live-vs-rigid gap once drift is controlled for)
 is already unlikely to reverse given the size of the effect.
+
+### Immediate re-run with a properly fixed rigid target -- confound removed, confirmed
+
+User re-ran the rigid-photo recording with the photo propped/fixed against a
+stationary object instead of hand-held, and separately tried to test whether camera
+auto-exposure affects the image (found no accessible manual exposure control for
+this camera, so the exposure sub-hypothesis specifically remains untested). Result:
+whole-recording head-translation range dropped to 2.2/0.85/10.9mm (close to
+`live_eye.csv`'s 1.8/3.8/4.4mm, vs the hand-held run's 28.5/13.3/35.3mm), and the
+local (0.5s) figures now need no drift correction at all:
+
+| | local RAW screen P90 (px) | local head-pose P90 (deg) | local translation P90 (mm) |
+|---|---|---|---|
+| live_eye | 23.3 | 0.022 | 0.15 |
+| rigid_photo (hand-held, drift-corrected) | 25.1 | 0.057 | 0.51 |
+| rigid_photo (fixed, no correction needed) | **22.1** | **0.020** | **0.13** |
+
+Three independent measurements now agree closely (22-25px). Finding 8's conclusion
+is confirmed a second, cleaner way: **a genuinely motionless target reproduces live-eye
+jitter almost exactly**, closing the physiological-cause question without relying on
+the local-window correction's assumptions.
+
+### Next: testing input-level averaging live
+
+Since the exposure sub-hypothesis could not be tested on this hardware, moved directly
+to testing the most promising mitigation candidate. Added
+`scripts/experiment_input_averaging.py` (requires `ETHXGazeEstimator.infer_normalized_angles`,
+a small behavior-preserving extraction from `predict()` — see that commit) which opens
+the camera, captures a live fixation, and compares P90 angular jitter of the model's
+per-frame output (K=1) against pixel-averaging the last K normalized face crops before
+one inference call (K=2..5). This tests input-level averaging specifically because the
+previously tested output-angle smoothing (Finding 2) gave only a modest ~12-14%
+improvement -- plausibly because output smoothing cannot undo noise the CNN has already
+nonlinearly amplified, whereas input averaging acts before that amplification. Awaiting
+a live run's results before drawing a conclusion.
