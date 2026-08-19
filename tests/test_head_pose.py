@@ -120,19 +120,33 @@ def test_unscaled_model_biases_distance_for_a_larger_than_canonical_face() -> No
     assert estimate.tz < 650.0 * 0.95
 
 
-def test_personal_face_scale_recovers_the_true_distance() -> None:
-    """The same 15%-larger-than-canonical face, now with the correct
-    face_scale carried on CameraIntrinsics (as automatic_intrinsics.py's
-    personal_face_scale, or a future live-calibrated equivalent, would
-    provide) -- the solved distance should land on the true one instead."""
+def test_rigid_solve_ignores_intrinsics_face_scale() -> None:
+    """CameraIntrinsics.face_scale (automatic_intrinsics.personal_face_scale)
+    is measured entirely from the eye-corner/iris pair -- LANDMARK_INDICES
+    positions 3-6, none of which are in RIGID_POINT_POSITIONS (nose,
+    forehead, temples, cheeks). An earlier version of this test asserted
+    that applying it here recovers the true distance for a uniformly
+    15%-larger synthetic face; that was only true because the synthetic
+    fixture scales all 11 points isotropically. A real recorded session
+    (docs/RESEARCH_LOG.md, the entry following "acceptance gate was still
+    calibrated...") measured the opposite for an actual human face: applying
+    the eye-derived scale to these rigid points took the solved distance
+    from +0.1% of a 695mm tape measurement to -12/-19% off. This solve must
+    therefore ignore intrinsics.face_scale entirely and stay pinned to the
+    unscaled-canonical-model bias, matching
+    test_unscaled_model_biases_distance_for_a_larger_than_canonical_face
+    regardless of what face_scale is set to.
+    """
     true_translation = np.asarray([[10.0], [-5.0], [650.0]], dtype=np.float64)
     face = _synthetic_face(translation=true_translation, face_scale=1.15)
 
-    estimate = SolvePnPHeadPoseEstimator(_make_intrinsics(1.15)).estimate(face, (1280, 720))
+    unscaled = SolvePnPHeadPoseEstimator().estimate(face, (1280, 720))
+    with_face_scale = SolvePnPHeadPoseEstimator(_make_intrinsics(1.15)).estimate(
+        face, (1280, 720)
+    )
 
-    assert estimate.tz == pytest.approx(650.0, rel=0.02)
-    assert estimate.tx == pytest.approx(10.0, abs=2.0)
-    assert estimate.ty == pytest.approx(-5.0, abs=2.0)
+    assert with_face_scale.tz == pytest.approx(unscaled.tz, rel=1e-6)
+    assert with_face_scale.tz < 650.0 * 0.95
 
 
 def test_default_face_scale_is_unscaled_canonical_model() -> None:

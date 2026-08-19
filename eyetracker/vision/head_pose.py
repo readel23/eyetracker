@@ -144,14 +144,18 @@ class SolvePnPHeadPoseEstimator(HeadPoseEstimator):
         if face.landmarks_pixels.shape[0] <= int(self.LANDMARK_INDICES.max()):
             return HeadPose()
         evidence_points = face.landmarks_pixels[self.LANDMARK_INDICES, :2].astype(np.float64)
-        # This user's face/eye scale relative to the canonical model
-        # (calibration.automatic_intrinsics.personal_face_scale, carried on
-        # CameraIntrinsics so it always travels and is applied atomically
-        # together with the camera matrix it was fitted alongside -- see
-        # VisionPipeline.set_camera_intrinsics). 1.0 (unscaled) until a
-        # personalized value has been calibrated and applied.
-        face_scale = self.intrinsics.face_scale if self.intrinsics is not None else 1.0
-        model_points = self.MODEL_POINTS[self.RIGID_POINT_POSITIONS] * face_scale
+        # personal_face_scale (calibration.automatic_intrinsics) is measured
+        # entirely from the eye-corner/iris pair -- LANDMARK_INDICES positions
+        # 3-6, none of which are in RIGID_POINT_POSITIONS. Applying it here
+        # was measured on a real session (docs/RESEARCH_LOG.md,
+        # "acceptance gate was still calibrated..." entry's follow-up) to
+        # assume the eye region's deviation from the canonical model transfers
+        # to the nose/forehead/temple/cheek anchors solved below, which it
+        # does not for this user: unscaled, this solve's distance matched a
+        # tape measurement to +0.1%; scaled by the eye-derived factor, it was
+        # -12 to -19% off. Left unscaled until a scale measured from these
+        # specific rigid points, not the eye corners, exists.
+        model_points = self.MODEL_POINTS[self.RIGID_POINT_POSITIONS]
         image_points = evidence_points[self.RIGID_POINT_POSITIONS]
         if self.intrinsics is None:
             focal_length = float(max(width, height))

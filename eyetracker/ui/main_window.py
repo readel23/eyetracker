@@ -1529,6 +1529,7 @@ class MainWindow(QMainWindow):
                 "distortion": np.round(intrinsics.distortion, 8).tolist(),
                 "source": intrinsics.source,
                 "confidence": intrinsics.confidence,
+                "face_scale": intrinsics.face_scale,
             }
             context["automatic_intrinsics_quality"] = {
                 "observation_count": automatic_intrinsics.observation_count,

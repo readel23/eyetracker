@@ -1419,3 +1419,126 @@ the user or made to gate anything, it needs its own recalibration pass first.
 3. Confidence-formula recalibration remains open, now with two independent pieces
    of evidence (this entry and the prior one) pointing at the same root cause: decay
    constants tuned for 6-point-era residual magnitudes.
+
+---
+
+## Entry: personal_face_scale was extrapolated from the eye region onto anatomy it never measured, tripling the live distance error
+
+### Observation
+
+User calibrated again after the threshold fix above -- automatic intrinsics was
+now accepted (confidence 0.03, matching the low-confidence side finding already
+flagged), and calibration itself completed. But the live HUD then showed
+"Дистанция 555 mm" against a 695 mm tape measurement -- a *larger* error than
+before face_scale existed (previously ~666 mm vs 695 mm, ~4% off). The
+calibration dialog's own diagnostic also printed "camera-eye distance RAW/metric
+609/609 mm" -- 609 mm during calibration, 555 mm live afterward: two different
+numbers for what the user reasonably assumed was the same "distance to camera."
+
+### Hypothesis
+
+`personal_face_scale` (`automatic_intrinsics.py`) is computed *exclusively* from
+`_EYE_CORNER_PAIRS` -- `LANDMARK_INDICES` positions 3-6 (outer/inner eye
+corners) against the iris diameter. But `SolvePnPHeadPoseEstimator`'s distance-
+determining `RIGID_POINT_POSITIONS` is `[0, 1, 7, 8, 9, 10]` -- nose tip,
+forehead, both temples, both cheeks -- *none of which overlap the points
+face_scale was measured from* (`head_pose.py:154`, before this fix). Applying a
+scalar measured on one facial region to an entirely different, unmeasured
+region assumes human faces scale isotropically. This session's own earlier
+entry already found evidence against that assumption within the eye region
+alone (outer-corner ratio 0.927 vs inner-corner ratio 0.840, an 8.7-point
+disagreement) -- extrapolating a single eye-only scalar to nose/forehead/
+temple/cheek is a materially larger, unvalidated leap.
+
+### Experiment: measure both variants on the same real frames
+
+Loaded the newest bundle's `raw_confirmation_head_pose_landmark_points_px` (96
+real frames) and the accepted camera matrix, and re-solved the RIGID subset
+both ways, holding everything else fixed:
+
+```
+face_scale=1.0 (unscaled canonical):        median tz=648.0 mm  (true=695, -6.8%)
+face_scale=0.869 (eye-derived, on RIGID):   median tz=563.3 mm  (true=695, -19.0%)
+```
+
+563.3 mm exactly matches this session's actually-recorded live `tz` -- confirming
+the live HUD number, the calibration-time regression, and this replay all trace
+to the same cause. Further isolating which piece of the eye_center computation
+in `ethxgaze.py` (`translation + rotation @ (EYE_CENTER_MODEL_MM * face_scale)`)
+was responsible:
+
+```
+pose unscaled + eye-offset unscaled:  eye_center norm median=695.8 mm (+0.1%)
+pose unscaled + eye-offset scaled:    eye_center norm median=689.5 mm (-0.8%)
+pose scaled   + eye-offset unscaled:  eye_center norm median=611.2 mm (-12.1%)
+pose scaled   + eye-offset scaled:    eye_center norm median=604.9 mm (-13.0%)
+```
+
+The RIGID pose solve is the entire effect (695.8 vs 611.2 mm, an 84 mm swing);
+whether the ~40 mm eye_center offset itself is scaled changes the result by
+under 1% either way -- noise-level, and still the same region the scale was
+actually measured from, so left as-is rather than touched without its own
+evidence.
+
+### Fix
+
+`head_pose.py`: `SolvePnPHeadPoseEstimator.estimate()` no longer multiplies
+`RIGID_POINT_POSITIONS` model points by `intrinsics.face_scale`. The field and
+its plumbing elsewhere (automatic_intrinsics.py's own internal fit, where it
+was separately validated not to disturb the focal-length fit;
+`camera_extrinsics.py`'s redundant-refit suppression; `ethxgaze.py`'s eye/face
+offset, shown above to be second-order either way) are untouched -- this is a
+single-line, single-function reversion, not a rollback of the whole
+personalization feature, and is justified only by the specific region-mismatch
+this experiment measured, not a general loss of confidence in the mechanism.
+
+Also fixed, independently: `main_window.py:1525` builds `context["camera_
+intrinsics"]` by hand (predates today's `face_scale` field) and was missing the
+key entirely, so replay code added earlier today that reads
+`context["camera_intrinsics"]["face_scale"]` (the `personal_face_scale_known`
+gate in `evaluation/regression.py`) was silently always seeing 1.0 for freshly
+recorded sessions regardless of what was actually active live. Added the
+missing key. This did not cause today's live bug (the live estimator uses the
+in-memory `CameraIntrinsics` object directly, not the serialized snapshot) but
+would have silently broken offline replay fidelity for every session recorded
+since face_scale was introduced.
+
+### Verification
+
+`test_head_pose.py`'s `test_personal_face_scale_recovers_the_true_distance` --
+which asserted the now-disproven behaviour on a synthetic face scaled
+*isotropically* across all 11 points (the exact assumption this real-data
+experiment falsifies for actual anatomy) -- rewritten as
+`test_rigid_solve_ignores_intrinsics_face_scale`, asserting the RIGID solve is
+now bit-identical whether or not `intrinsics.face_scale` is set, and still
+biased the same way `test_unscaled_model_biases_distance_for_a_larger_than_
+canonical_face` already covers. Re-ran the real 96-frame session through the
+actual `SolvePnPHeadPoseEstimator` class (not the standalone reimplementation
+used above): median tz = 648.0 mm, -6.8% vs the 695 mm tape measurement --
+back to the same ballpark as the pre-face_scale baseline (~666 mm, -4%, a
+different session), not the -19% this bug caused. 338 tests pass.
+
+### Current bottleneck
+
+The remaining -6.8% is not new; it predates face_scale and was already flagged
+as an open, smaller-magnitude gap. The `eye_center`-based distance (what
+`camera-eye distance` and the gaze-ray origin actually use) already lands at
++0.1% real-data-confirmed once the pose solve is unscaled, which is the
+quantity that matters most for gaze accuracy -- the `tz` figure shown in the
+live HUD is a secondary diagnostic, not what gaze rays are computed from.
+
+### Next
+
+1. Ask the user to calibrate and check the live distance HUD once more to
+   confirm this is resolved on their hardware, not just on replay of one
+   already-recorded session.
+2. `personal_face_scale` is not proven wrong -- only its application to
+   RIGID_POINT_POSITIONS was. It remains available on `CameraIntrinsics` and
+   still suppresses the redundant camera_extrinsics.py statistical refit
+   (`personal_face_scale_known`); that gate has not been directly tested
+   against real data the way this entry tested head_pose.py, and is worth the
+   same scrutiny once there is a concrete symptom to chase, rather than
+   revisited speculatively now.
+3. Confidence-formula recalibration remains open (third piece of evidence now:
+   this session's confidence=0.03 for what turned out to be a genuinely good
+   intrinsics fit, once distance is measured correctly).
