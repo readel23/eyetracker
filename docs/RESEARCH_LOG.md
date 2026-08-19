@@ -555,3 +555,68 @@ previously tested output-angle smoothing (Finding 2) gave only a modest ~12-14%
 improvement -- plausibly because output smoothing cannot undo noise the CNN has already
 nonlinearly amplified, whereas input averaging acts before that amplification. Awaiting
 a live run's results before drawing a conclusion.
+
+## Finding 9 — the noise is temporally correlated (~250-300ms), consistent with camera AGC/AE hunting
+
+`scripts/experiment_input_averaging.py` live run (20s, live eye, K=1..5):
+
+```
+K=1  (0ms):    P90 = 0.840 deg
+K=2  (33ms):   P90 = 0.787 deg
+K=3  (67ms):   P90 = 0.760 deg
+K=4  (100ms):  P90 = 0.739 deg
+K=5  (133ms):  P90 = 0.735 deg
+```
+
+Input-level pixel averaging gave essentially the **same modest ~12.5% ceiling**
+as the earlier output-angle smoothing test (Finding 2, ~12-14%). This rules out
+"output smoothing can't undo already-amplified noise" as the explanation for that
+ceiling -- averaging further upstream, before any amplification, hits the same wall.
+If the underlying per-frame noise were independent, K=5 should cut P90 by a factor
+of sqrt(5) ~= 2.2x (about 55%), not 12.5%. That gap directly implies the noise is
+**temporally correlated**, not white.
+
+Quantified this directly, offline, on the already-recorded `live_eye.csv` (no new
+capture needed): computed the autocorrelation of the RAW screen-x signal after
+removing slow (~2s) postural drift with a rolling-median high-pass filter.
+
+```
+lag(frames) lag(ms)  autocorrelation
+    0          0         1.000
+    1         31         0.803
+    2         63         0.666
+    3         94         0.547
+    4        126         0.436
+    5        157         0.346
+    6        188         0.245
+    8        251         0.114
+   10        314         0.026   <- effectively decorrelated
+```
+
+The noise decorrelates over roughly **8-10 frames (~250-300ms)** at 30fps -- far
+longer than a few-frame averaging window, and squarely in the range of typical
+consumer-webcam auto-exposure/auto-gain-control (AGC/AE) convergence times. This is
+strong circumstantial (not yet directly proven, since exposure lock could not be
+tested on this camera -- see the prior entry) support for camera AGC/AE hunting as
+the physical noise source, and it explains why neither of the two averaging
+mitigations tested so far can do much better than ~12-14%: at any window short
+enough to keep real calibration latency reasonable (the production per-target
+collection window is ~450ms, i.e. ~13-15 frames), a meaningful fraction of the
+samples are still correlated rather than independent, so the effective sample count
+for noise averaging is much smaller than the raw frame count suggests.
+
+Practical implications:
+- The existing calibration protocol's ~450ms per-target collection window
+  (`_aggregate_fixations` in `ray_model.py`) does exceed the ~300ms correlation
+  timescale, so it should already be capturing some of this averaging benefit --
+  worth checking directly whether its effective noise reduction matches the
+  sqrt(N)-with-correlation expectation or falls short for an unrelated reason (e.g.
+  the 1.35-1.46x ray-space amplification from Finding 7 eating back some of the gain).
+- A more targeted next mitigation, not yet tested: **per-frame photometric
+  normalization of the normalized face crop before inference** (e.g. mean/contrast
+  normalization) to directly cancel slow luminance drift, rather than only averaging
+  over it. This attacks the plausible root cause (AGC/AE-driven brightness variation)
+  instead of paying a latency cost for partial noise cancellation.
+- Camera-level exposure lock remains untested on this hardware and would be the
+  cleanest confirmation if a camera/driver with accessible manual exposure becomes
+  available.
