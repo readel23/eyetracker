@@ -692,3 +692,37 @@ instability in Finding 1. That is a testable claim (compare single-corrector vs.
 both-correctors accuracy across several independent recorded sessions), not
 something to resolve by removing code on priors. Left for a dedicated follow-up
 with real comparative data rather than acted on now.
+
+## 2026-08-19 (continued 5) — the analyzed session's geometry solve may be stale relative to today's code
+
+While investigating why Path A's `MIN_AUTOMATIC_EXTRINSICS_CONFIDENCE = 0.40` gate
+(`camera_extrinsics.py:16,935`) apparently let through the analyzed session's
+0.349 confidence despite the condition reading `if camera_anchor_mm is None and
+confidence < MIN_AUTOMATIC_EXTRINSICS_CONFIDENCE: raise`, tried to replay the
+exact stored evidence by hand and hit two of my own methodology bugs in a row
+(omitted `geometry_motion_step` labels, then omitted head-pose evidence on the
+foundation frames) before switching to the correct, already-existing replay path:
+calling `evaluate_recorded_run` itself (not reimplementing its construction logic).
+
+Result: `current_extrinsics_replay` (a fresh call to `estimate_camera_extrinsics`
+with the exact stored training samples, lens/center frames, and intrinsics, built
+by `evaluate_recorded_run`'s own correct logic) now returns **confidence 0.744**,
+`position_source: "automatic-ray-parallax"` -- a different method and a
+substantially higher confidence than the **0.349**, `"automatic-screen-facing-head-pose"`
+that was actually recorded as active for this session on 2026-08-14.
+
+Not yet explained: whether this is (a) unrelated code evolution between the
+recording date and this session's baseline commit -- entirely possible, since the
+project had no git history at all before this session, so any amount of prior
+undocumented iteration could have changed `camera_extrinsics.py`'s method
+preference/selection order -- or (b) the live UI flow's three separate call sites
+(`calibration_dialog.py:756,915,1067`, each passing different argument
+combinations) select differently than a single direct call does. Distinguishing
+these needs either git history that does not exist, or a careful line-by-line
+comparison of what each call site actually passes -- lower value than just
+observing what a fresh live calibration selects with today's code.
+
+Practical takeaway: a fresh calibration recorded today (which will exercise the
+longer 0.90s collection window from the prior commit too) is the efficient way to
+resolve this empirically, rather than more code archaeology. Folded into the
+next ask to the user.
