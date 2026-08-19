@@ -726,3 +726,19 @@ Practical takeaway: a fresh calibration recorded today (which will exercise the
 longer 0.90s collection window from the prior commit too) is the efficient way to
 resolve this empirically, rather than more code archaeology. Folded into the
 next ask to the user.
+
+One hypothesis was checked and revised: whether the early "preliminary" estimate
+(`calibration_dialog.py:756`, fit on only the 2-anchor lens/center frames before the
+25-point stage even runs) permanently locks in `self.extrinsics_estimate` and
+prevents the later, richer `_finish_automatic_extrinsics` (`:1067`, using the full
+guided-motion + 25-point data) from ever superseding it. Traced the call graph:
+`_begin_automatic_extrinsics_if_needed` (`:936`) is invoked unconditionally after
+the preliminary succeeds (`:819`, gated only on `_automatic_extrinsics_attempted`,
+not on whether `extrinsics_estimate` is already set), and `_finish_automatic_extrinsics`
+does reassign `self.extrinsics_estimate` (via `_accept_automatic_extrinsics`, `:979`)
+when it completes -- so the preliminary is not, in the normal path, a permanent lock.
+The 0.349-vs-0.744 discrepancy more likely comes from an argument/data difference
+between what `_finish_automatic_extrinsics` actually passed live and what the
+replay reconstructs (e.g. `screen_anchor_samples` provenance), not premature
+acceptance. Not fully isolated; same conclusion applies -- resolve with a fresh
+live run rather than more tracing.
