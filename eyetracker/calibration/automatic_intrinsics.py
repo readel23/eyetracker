@@ -27,6 +27,21 @@ _EYE_CORNER_PAIRS = ((3, 4), (5, 6))
 # bad measurement (poor lighting, partial occlusion, motion blur) rather than
 # real anatomy, and is discarded rather than applied.
 _PLAUSIBLE_SCALE_RANGE = (0.75, 1.35)
+# Acceptance gate for the rigid-subset reprojection residual (see
+# `_IntrinsicsFit.rigid_subset_per_view_errors`). Fitting on all 11 points
+# (instead of the old 6-point rigid-only fit) trades a higher noise floor for
+# far better depth conditioning, so the old 6-point-era limits (3.0/4.5 px)
+# no longer describe a healthy fit -- re-derived from 13 real recorded
+# sessions spanning 2026-08-13..2026-08-19 (one user, two cameras), whose
+# rigid_rms ranged 2.45-3.16 px (p90 3.14) and rigid_p95 ranged 2.94-4.33 px
+# (p90 4.03) with no independent quality signal indicating any of them were
+# bad captures. The old limit sat almost exactly at that p90, so it was
+# rejecting a healthy fraction of normal sessions. These limits keep ~25-30%
+# margin above the observed max instead of sitting at the observed edge.
+# Still only one user/camera pair's worth of evidence -- revisit once
+# multi-camera/multi-user data exists (see docs/RESEARCH_LOG.md).
+_RIGID_RMS_LIMIT_PX = 4.0
+_RIGID_P95_LIMIT_PX = 5.5
 
 
 def _intrinsics_model_points() -> NDArray[np.float64]:
@@ -558,11 +573,11 @@ def estimate_automatic_intrinsics(
         raise ValueError("automatic intrinsics produced implausible focal lengths")
     if not 0.7 <= fx / fy <= 1.3 or not (0.0 <= cx <= width and 0.0 <= cy <= height):
         raise ValueError("automatic intrinsics produced implausible pixel geometry")
-    if rigid_rms > 3.0 or p95 > 4.5:
+    if rigid_rms > _RIGID_RMS_LIMIT_PX or p95 > _RIGID_P95_LIMIT_PX:
         raise ValueError(
             f"automatic intrinsics reprojection is too large ({rigid_rms:.2f}/{p95:.2f} px)"
         )
-    if cross_p95 > max(4.5, p95 * 1.5):
+    if cross_p95 > max(_RIGID_P95_LIMIT_PX, p95 * 1.5):
         raise ValueError(
             "automatic intrinsics did not generalize to held-out face views "
             f"(cross-view P95 {cross_p95:.2f} px)"

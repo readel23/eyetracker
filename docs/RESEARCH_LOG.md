@@ -1314,3 +1314,108 @@ degrade it, the natural prediction is that a fresh calibration's reported distan
 should now land very close to RAW's already-excellent number -- worth one more live
 check to confirm, not urgent given how directly this follows from evidence already in
 hand.
+
+---
+
+## Entry: automatic-intrinsics acceptance gate was still calibrated for the old 6-point fit, spuriously rejecting healthy sessions
+
+### Observation
+
+User attempted live calibration twice after the previous entry's fixes and both
+failed at the RAW-confirmation stage: "median 108 > 100 px" and "P95 repeatability
+109 > 99 px (selection P95 73 px)", saved to `calibration-20260819-162519-400432.npz`
+and `calibration-20260819-162728-446551.npz`.
+
+### Hypothesis and check
+
+Both bundles' `context["camera_intrinsics"]` were `None` and `camera_geometry_source`
+carried the `-approximate-optics` suffix -- automatic intrinsics had been rejected
+and the session fell back to generic, unpersonalized optics, meaning *none* of this
+session's geometric fixes (11-point fit, principal-point pinning, face_scale) were
+active during either RAW-confirmation attempt. Re-running
+`estimate_automatic_intrinsics` directly on each bundle's 36 raw observations
+reproduced the exact rejection: `"reprojection is too large (3.16/3.83 px)"` and
+`"(3.15/4.07 px)"` -- both just over the `rigid_rms > 3.0 or p95 > 4.5` gate
+(`automatic_intrinsics.py`), which is the **unmodified 6-point-era threshold**: it was
+never recalibrated after this session's earlier switch from fitting on the 6-point
+rigid subset to fitting on all 11 points (see the 11-point-intrinsics-fix entry
+above). Fitting on more, less-uniformly-rigid points trades a higher residual noise
+floor for far better depth conditioning -- the old threshold doesn't know that.
+
+### Experiment: gather the real distribution instead of guessing a new number
+
+Wrote `gather_rigid_rms.py` (scratchpad) to compute `rigid_rms`/`rigid_p95` directly
+via `_fit_pinhole` + `personal_face_scale` on every real recorded session with
+intrinsics observations (13 total, spanning 2026-08-13 through 2026-08-19),
+bypassing the accept/reject gate entirely so rejected sessions are visible too:
+
+```
+rigid_rms:  min=2.45  median=2.69  max=3.16  p90=3.14
+rigid_p95:  min=2.94  median=3.64  max=4.33  p90=4.03
+```
+
+The old `rigid_rms > 3.0` cutoff sits almost exactly at this real distribution's p90
+-- it was rejecting a healthy fraction of ordinary sessions purely from normal
+run-to-run variability, not from any independent evidence of bad data (no
+tape-measurement or other ground truth flags these 13 as good/bad; they're simply
+what a working system produced across 6 days). The two live failures (3.16, 3.15) are
+not distinguishable from several sessions that were previously accepted (e.g. 3.11,
+2.97) -- the same noise level was passing or failing depending on which side of an
+untested cutoff it happened to land on. Also notable: `personal_face_scale` was tight
+and reproducible across the session's three fresh Aug-19 captures (0.8726, 0.8692,
+0.8781, all independent captures of the same physical face) -- the scale measurement
+itself was fine in both "rejected" sessions; only the unrelated focal-length residual
+gate was miscalibrated.
+
+### Fix
+
+`automatic_intrinsics.py`: replaced the inline `3.0`/`4.5` literals with named
+`_RIGID_RMS_LIMIT_PX = 4.0` / `_RIGID_P95_LIMIT_PX = 5.5`, chosen to keep roughly
+25-30% margin above the observed max (3.16 / 4.33) across the 13-session evidence
+above rather than sitting at the observed edge or picking a round number blind. The
+`cross_p95` held-out generalization gate's floor (previously the same reused `4.5`
+literal) now reads `_RIGID_P95_LIMIT_PX` too, so it moves consistently with the
+primary gate instead of drifting out of sync.
+
+This is still evidence from one user's camera(s), not a multi-camera/multi-user
+distribution -- same caveat as the confidence-formula decision below. Revisit once
+broader hardware/user evidence exists.
+
+### Verification
+
+`tests/test_automatic_intrinsics.py` (9 tests) and the full suite (338 tests) pass
+unchanged -- the deliberately gross synthetic shape-mismatch test
+(`test_intrinsics_rejects_rather_than_silently_absorbs_a_gross_shape_mismatch`,
+7-12 px per-point distortion on 5/11 points) still raises under the new, looser
+limits, confirming the gate still catches genuinely bad data and the fix isn't just
+disabling the check.
+
+Re-ran both real failed bundles through the *full* `estimate_automatic_intrinsics`
+(not just `_fit_pinhole`) with the fix applied: both now **accepted**
+(`fx=1506/fy=1438, face_scale=0.8692` and `fx=1570/fy=1497, face_scale=0.8781`).
+
+### Side finding, not fixed here: confidence formula is now systematically low
+
+Both accepted sessions report `confidence=0.036` and `0.027` -- the confidence
+formula's `exp(-rigid_rms/2.0) * exp(-p95/3.0)` decay constants are *also* tuned to
+the old, much-tighter 6-point-era residual scale, so a structurally healthy 11-point
+fit now reports a misleadingly low confidence number. This is the same gap already
+flagged and deliberately deferred in the 11-point-intrinsics-fix entry above
+("Confidence-formula recalibration for the new 11-point regime... pending more
+multi-camera data") -- nothing currently gates on this value (see the comment at
+`automatic_intrinsics.py` above the confidence computation), so it is left as-is
+rather than opportunistically retuned on the same single-camera evidence used for the
+hard gate above. Flagging here so it isn't lost: if confidence is ever surfaced to
+the user or made to gate anything, it needs its own recalibration pass first.
+
+### Next
+
+1. Ask the user to attempt calibration again to confirm it now succeeds live, and
+   that RAW-confirmation accuracy improves once this session's geometric fixes are
+   actually active end-to-end (previously blocked by this exact rejection).
+2. A session with every fix active simultaneously (11-point intrinsics, principal
+   point pinning, live face_scale, redundant-refit suppression, and this threshold
+   fix) still has not been cleanly observed end-to-end -- this was the blocker.
+3. Confidence-formula recalibration remains open, now with two independent pieces
+   of evidence (this entry and the prior one) pointing at the same root cause: decay
+   constants tuned for 6-point-era residual magnitudes.
