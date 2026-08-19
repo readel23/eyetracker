@@ -210,7 +210,11 @@ class _PointGeometrySession:
         ray = result.gaze.raw_ray or result.gaze.ray
         direction = np.asarray(ray.direction, dtype=np.float64)
         origin = np.asarray(ray.origin, dtype=np.float64)
-        if direction.shape != (3,) or origin.shape != (3,) or not np.all(np.isfinite(direction + origin)):
+        if (
+            direction.shape != (3,)
+            or origin.shape != (3,)
+            or not np.all(np.isfinite(direction + origin))
+        ):
             return
         corners = result.face.landmarks_normalized[[33, 133, 362, 263], :2]
         face_center = np.mean(corners, axis=0) - 0.5
@@ -262,33 +266,29 @@ class _PointGeometrySession:
         median_direction = normalize_vector(np.median(directions, axis=0))
         gaze_spread = float(
             np.percentile(
-                np.degrees(
-                    np.arccos(
-                        np.clip(directions @ median_direction, -1.0, 1.0)
-                    )
-                ),
+                np.degrees(np.arccos(np.clip(directions @ median_direction, -1.0, 1.0))),
                 95.0,
             )
         )
         translation_spread = float(
             np.percentile(np.linalg.norm(translations - median_t, axis=1), 95.0)
         )
-        rotation_spread = float(
-            np.percentile(np.linalg.norm(angles - median_a, axis=1), 95.0)
-        )
+        rotation_spread = float(np.percentile(np.linalg.norm(angles - median_a, axis=1), 95.0))
         if gaze_spread > 1.5 or translation_spread > 6.0 or rotation_spread > 1.0:
             self.last_retry_reason = (
                 f"unstable capture: gaze {gaze_spread:.2f} deg, translation "
                 f"{translation_spread:.1f} mm, pose {rotation_spread:.2f} deg"
             )
             state_ids = {id(sample) for sample in state_samples}
-            self.samples = [
-                sample for sample in self.samples if id(sample) not in state_ids
-            ]
+            self.samples = [sample for sample in self.samples if id(sample) not in state_ids]
             self._stable_since = None
             self._last_sample_time = float("-inf")
             return
-        if state.pose_key == "neutral" and state.fixation == "screen" and self._neutral_translation is None:
+        if (
+            state.pose_key == "neutral"
+            and state.fixation == "screen"
+            and self._neutral_translation is None
+        ):
             self._neutral_translation = median_t
             self._neutral_angles = median_a
         if state.fixation == "screen":
@@ -301,9 +301,7 @@ class _PointGeometrySession:
             ]
             self._screen_pose_references[(state.repetition, state.pose_key)] = (
                 np.median(
-                    np.asarray(
-                        [sample.head_translation for sample in pose_screen_samples]
-                    ),
+                    np.asarray([sample.head_translation for sample in pose_screen_samples]),
                     axis=0,
                 ),
                 np.median(
@@ -375,9 +373,7 @@ class _PointGeometrySession:
             if self.language != "ru"
             else f"Кадры {self._state_sample_count()}/{self.MIN_SAMPLES_PER_STATE}"
         )
-        return (
-            f"{prefix} · {self.pose_instruction}; {self.fixation_instruction}. {frames}"
-        )
+        return f"{prefix} · {self.pose_instruction}; {self.fixation_instruction}. {frames}"
 
 
 class PointGeometryExperimentDialog(QDialog):
@@ -468,9 +464,7 @@ class PointGeometryExperimentDialog(QDialog):
         self._timer.stop()
         try:
             report = run_point_geometry_experiment(self.session.samples, self.monitor)
-            path = self.store.save(
-                report, self.session.samples, source_monitor=self.monitor
-            )
+            path = self.store.save(report, self.session.samples, source_monitor=self.monitor)
         except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
             self._fail(str(exc))
             return
@@ -550,8 +544,7 @@ class PointGeometryExperimentDialog(QDialog):
             and self.session.last_retry_reason
             and self.language == "ru"
             else f"Retry: {self.session.last_retry_reason}. SPACE — start measurement"
-            if self._awaiting_measurement_confirmation
-            and self.session.last_retry_reason
+            if self._awaiting_measurement_confirmation and self.session.last_retry_reason
             else "Наведите взгляд. Данные не собираются. SPACE — начать замер"
             if self._awaiting_measurement_confirmation and self.language == "ru"
             else "Aim your gaze. No data is being collected. SPACE — start measurement"

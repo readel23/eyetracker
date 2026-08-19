@@ -81,15 +81,11 @@ def test_fixation_mode_strongly_reduces_jitter_without_long_saccade_lag() -> Non
     gaze_filter = OneEuroGazeFilter(min_cutoff=1.2, beta=0.012)
     stationary = rng.normal(0.0, 3.0, size=240)
     filtered = [
-        gaze_filter.filter(value, 0.0, index / 60.0)[0]
-        for index, value in enumerate(stationary)
+        gaze_filter.filter(value, 0.0, index / 60.0)[0] for index, value in enumerate(stationary)
     ]
 
     assert np.std(filtered[60:]) < np.std(stationary[60:]) * 0.35
 
     start = len(stationary)
-    transition = [
-        gaze_filter.filter(80.0, 0.0, (start + index) / 60.0)[0]
-        for index in range(7)
-    ]
+    transition = [gaze_filter.filter(80.0, 0.0, (start + index) / 60.0)[0] for index in range(7)]
     assert transition[-1] >= 72.0

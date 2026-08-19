@@ -312,7 +312,9 @@ def validate_screen_anchor_capture(
         ]
         robust_frames = _robust_frames(frames)
         robust_ids = {id(frame) for frame in robust_frames}
-        robust_group = [sample for sample, frame in zip(group, frames, strict=True) if id(frame) in robust_ids]
+        robust_group = [
+            sample for sample, frame in zip(group, frames, strict=True) if id(frame) in robust_ids
+        ]
         directions = np.asarray([frame.direction for frame in robust_frames], dtype=np.float64)
         dispersion = _angular_dispersion(directions)
         drift = _temporal_direction_drift(robust_frames)

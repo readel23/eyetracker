@@ -134,9 +134,7 @@ def analyze(path: Path) -> dict[str, object]:
     # candidate screen maps instead of crashing on ``model: null``.
     stored_payload = metadata.get("model")
     stored = (
-        calibration_model_from_dict(stored_payload)
-        if isinstance(stored_payload, dict)
-        else None
+        calibration_model_from_dict(stored_payload) if isinstance(stored_payload, dict) else None
     )
     stored_observations = [] if stored is None else _observations(groups, stored, 0)
     drop_sweep = (

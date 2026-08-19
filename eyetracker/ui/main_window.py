@@ -1887,9 +1887,7 @@ class MainWindow(QMainWindow):
             self,
             language=self.language,
             target_variant=(
-                "confirmation"
-                if self._pending_benchmark_refinement is not None
-                else "standard"
+                "confirmation" if self._pending_benchmark_refinement is not None else "standard"
             ),
         )
         self._benchmark_dialog = dialog
@@ -1995,9 +1993,7 @@ class MainWindow(QMainWindow):
             else "standard measurement grid"
         )
         if self.tracker is not None and self.tracker.pipeline.screen_projector is not None:
-            decision_line = (
-                f"Model decision: {refinement_outcome}\n" if refinement_outcome else ""
-            )
+            decision_line = f"Model decision: {refinement_outcome}\n" if refinement_outcome else ""
             details = (
                 f"Model tested: {_calibration_model_label(active_model)}\n"
                 f"Grid: {grid_label}\n"

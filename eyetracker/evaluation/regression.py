@@ -1190,12 +1190,8 @@ def evaluate_recorded_run(path: Path, *, refit_current: bool = True) -> dict[str
             )
             if "foundation_screen_targets" in archive.files:
                 screen_features = _features(archive, "foundation_screen_features", metadata)
-                screen_targets = np.asarray(
-                    archive["foundation_screen_targets"], dtype=np.float64
-                )
-                screen_weights = np.asarray(
-                    archive["foundation_screen_weights"], dtype=np.float64
-                )
+                screen_targets = np.asarray(archive["foundation_screen_targets"], dtype=np.float64)
+                screen_weights = np.asarray(archive["foundation_screen_weights"], dtype=np.float64)
                 screen_origins = np.asarray(
                     archive["foundation_screen_gaze_origins"], dtype=np.float64
                 )
@@ -1390,9 +1386,7 @@ def evaluate_recorded_run(path: Path, *, refit_current: bool = True) -> dict[str
                             lens_frames,
                             center_frames,
                             monitor,
-                            camera_anchor_mm=(
-                                monitor.camera_offset_mm if measured_mount else None
-                            ),
+                            camera_anchor_mm=(monitor.camera_offset_mm if measured_mount else None),
                             screen_anchor_samples=screen_anchor_samples,
                         )
                     except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:

@@ -404,9 +404,7 @@ class PhysicalRayCalibrationModel(CalibrationModel):
             "output_lower": self.output_lower.tolist(),  # type: ignore[union-attr]
             "output_upper": self.output_upper.tolist(),  # type: ignore[union-attr]
             "pose_support_center": (
-                None
-                if self.pose_support_center is None
-                else self.pose_support_center.tolist()
+                None if self.pose_support_center is None else self.pose_support_center.tolist()
             ),
             "pose_support_scale": (
                 None if self.pose_support_scale is None else self.pose_support_scale.tolist()

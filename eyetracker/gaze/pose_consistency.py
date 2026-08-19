@@ -208,9 +208,7 @@ class PoseConsistentRayCorrector:
         # These are observability scales in the units produced by solvePnP;
         # they prevent a nearly unobserved axis from acquiring an enormous
         # coefficient, but never add a coordinate correction.
-        minimum_scale = np.asarray(
-            [8.0, 6.0, 5.0, 0.035, 0.035, 25.0], dtype=np.float64
-        )
+        minimum_scale = np.asarray([8.0, 6.0, 5.0, 0.035, 0.035, 25.0], dtype=np.float64)
         scale = np.maximum(
             np.percentile(np.abs(state_matrix - neutral), 95.0, axis=0), minimum_scale
         )
@@ -237,9 +235,7 @@ class PoseConsistentRayCorrector:
             errors = np.linalg.norm(target_matrix - design @ coefficients, axis=1)
             median = float(np.median(errors))
             robust_scale = max(float(np.median(np.abs(errors - median))) * 1.4826, 0.20)
-            robust_weights = np.minimum(
-                1.0, (2.5 * robust_scale) / np.maximum(errors, 1e-9)
-            )
+            robust_weights = np.minimum(1.0, (2.5 * robust_scale) / np.maximum(errors, 1e-9))
             weights = base_weights * robust_weights
         return cls(
             neutral,

@@ -262,7 +262,9 @@ class PersonalGazeRayCorrector:
                 target_keys[:screen_count],
             )
             if len(anchor_points) < 8:
-                raise ValueError("personal ray residual needs at least eight distinct screen anchors")
+                raise ValueError(
+                    "personal ray residual needs at least eight distinct screen anchors"
+                )
             distances = _squared_distances(anchor_points, anchor_points)
             positive = distances[distances > 1e-9]
             median_distance = float(np.median(positive)) if positive.size else 1.0
@@ -272,9 +274,9 @@ class PersonalGazeRayCorrector:
             try:
                 residual_coefficients = np.linalg.solve(regularized, anchor_residuals)
             except np.linalg.LinAlgError:
-                residual_coefficients = np.linalg.lstsq(
-                    regularized, anchor_residuals, rcond=None
-                )[0]
+                residual_coefficients = np.linalg.lstsq(regularized, anchor_residuals, rcond=None)[
+                    0
+                ]
             residual_points = anchor_points
         return cls(
             degree,
@@ -298,7 +300,10 @@ class PersonalGazeRayCorrector:
             self.angle_upper,
         )
         corrected = _design(standardized[None, :], self.degree)[0] @ self.coefficients
-        if self.residual_anchor_points is not None and self.residual_anchor_coefficients is not None:
+        if (
+            self.residual_anchor_points is not None
+            and self.residual_anchor_coefficients is not None
+        ):
             distances = _squared_distances(standardized[None, :], self.residual_anchor_points)
             corrected += (
                 np.exp(-self.residual_gamma * distances)[0] @ self.residual_anchor_coefficients
@@ -429,9 +434,5 @@ class PersonalGazeRayCorrector:
                 else np.asarray(data["residual_anchor_coefficients"], dtype=np.float64)
             ),
             float(data.get("residual_gamma", 1.0)),
-            (
-                None
-                if data.get("residual_alpha") is None
-                else float(data["residual_alpha"])
-            ),
+            (None if data.get("residual_alpha") is None else float(data["residual_alpha"])),
         )

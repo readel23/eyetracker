@@ -53,9 +53,7 @@ class PoseDirectionModel:
             np.asarray(state, dtype=np.float64) - self.neutral_state
         ) / self.state_scale
         normalized_gaze = (raw_angles - self.neutral_gaze_angles) / self.gaze_angle_scale
-        design = np.concatenate(
-            (np.ones(1, dtype=np.float64), normalized_state, normalized_gaze)
-        )
+        design = np.concatenate((np.ones(1, dtype=np.float64), normalized_state, normalized_gaze))
         correction = design @ self.coefficients
         pitch, yaw = gaze_vector_to_angles(normalize_vector(direction))
         return gaze_angles_to_vector(
@@ -131,9 +129,7 @@ def _fit_direction_model(
     if len(selected) < 35 or len({sample.pose_key for sample in selected}) < 8:
         raise ValueError("point geometry needs lens fixations in at least eight head poses")
     states = np.asarray([sample.state for sample in selected], dtype=np.float64)
-    raw_directions = np.asarray(
-        [sample.raw_direction for sample in selected], dtype=np.float64
-    )
+    raw_directions = np.asarray([sample.raw_direction for sample in selected], dtype=np.float64)
     raw_angles = np.asarray(
         [_angles_degrees(direction) for direction in raw_directions], dtype=np.float64
     )
@@ -154,9 +150,7 @@ def _fit_direction_model(
         )
     )
     neutral_gaze = (
-        reference.neutral_gaze_angles
-        if reference is not None
-        else np.median(raw_angles, axis=0)
+        reference.neutral_gaze_angles if reference is not None else np.median(raw_angles, axis=0)
     )
     gaze_scale = (
         reference.gaze_angle_scale
@@ -184,8 +178,7 @@ def _fit_direction_model(
             raise ValueError("expected gaze directions do not match point samples")
     targets = np.asarray(
         [
-            (_angles_degrees(truth) - _angles_degrees(raw) + 180.0) % 360.0
-            - 180.0
+            (_angles_degrees(truth) - _angles_degrees(raw) + 180.0) % 360.0 - 180.0
             for truth, raw in zip(expected, raw_directions, strict=True)
         ],
         dtype=np.float64,
@@ -198,9 +191,7 @@ def _fit_direction_model(
         [
             max(sample.confidence, 0.05)
             * (5.0 if sample.fixation == "lens" else 1.0)
-            / stage_counts[
-                (sample.repetition, sample.pose_key, sample.fixation, sample.target_key)
-            ]
+            / stage_counts[(sample.repetition, sample.pose_key, sample.fixation, sample.target_key)]
             for sample in selected
         ],
         dtype=np.float64,
@@ -247,7 +238,9 @@ def _fit_direction_model(
     )
 
 
-def _proper_rotation(source: FloatArray, destination: FloatArray, weights: FloatArray) -> FloatArray:
+def _proper_rotation(
+    source: FloatArray, destination: FloatArray, weights: FloatArray
+) -> FloatArray:
     covariance = (source * weights[:, None]).T @ destination
     left, _, right = np.linalg.svd(covariance)
     rotation = right.T @ left.T
@@ -272,9 +265,7 @@ def _screen_arrays(
         raise ValueError("point geometry needs five screen targets across multiple poses")
     pose_targets: dict[tuple[int, str], set[str]] = {}
     for sample in screen:
-        pose_targets.setdefault((sample.repetition, sample.pose_key), set()).add(
-            sample.target_key
-        )
+        pose_targets.setdefault((sample.repetition, sample.pose_key), set()).add(sample.target_key)
     crossed_pose_count = sum(len(targets) >= 5 for targets in pose_targets.values())
     if crossed_pose_count < 8:
         raise ValueError(
@@ -286,17 +277,14 @@ def _screen_arrays(
         group_counts[key] = group_counts.get(key, 0) + 1
     origins, directions, targets, weights = [], [], [], []
     for sample in screen:
-        x_mm, y_mm = monitor.pixels_to_millimeters(
-            sample.target_x_px, sample.target_y_px
-        )
+        x_mm, y_mm = monitor.pixels_to_millimeters(sample.target_x_px, sample.target_y_px)
         origins.append(sample.raw_origin)
         directions.append(model.correct(sample.state, sample.raw_direction))
         targets.append(np.asarray([x_mm, y_mm, 0.0], dtype=np.float64))
         key = (sample.repetition, sample.pose_key, sample.target_key)
         weights.append(max(sample.confidence, 0.05) / group_counts[key])
     return tuple(
-        np.asarray(values, dtype=np.float64)
-        for values in (origins, directions, targets, weights)
+        np.asarray(values, dtype=np.float64) for values in (origins, directions, targets, weights)
     )
 
 
@@ -316,12 +304,8 @@ def _fit_geometry_once(
         projectors = np.eye(3)[None, :, :] - np.einsum(
             "ni,nj->nij", monitor_directions, monitor_directions
         )
-        origin_scale_columns = np.einsum(
-            "nij,nj->ni", projectors, (rotation @ origins.T).T
-        )
-        matrices = np.concatenate(
-            [projectors, origin_scale_columns[:, :, None]], axis=2
-        )
+        origin_scale_columns = np.einsum("nij,nj->ni", projectors, (rotation @ origins.T).T)
+        matrices = np.concatenate([projectors, origin_scale_columns[:, :, None]], axis=2)
         rhs = np.einsum("nij,nj->ni", projectors, targets)
         effective = weights * robust
         root = np.sqrt(effective)
@@ -336,9 +320,7 @@ def _fit_geometry_once(
         origin_scale = float(candidate_state[3])
         target_camera = (rotation.T @ (targets - translation).T).T
         scaled_origins = origin_scale * origins
-        parameters = np.einsum(
-            "ni,ni->n", directions, target_camera - scaled_origins
-        )
+        parameters = np.einsum("ni,ni->n", directions, target_camera - scaled_origins)
         closest_camera = scaled_origins + directions * parameters[:, None]
         source_center = np.average(closest_camera, axis=0, weights=effective)
         target_center = np.average(targets, axis=0, weights=effective)
@@ -349,9 +331,7 @@ def _fit_geometry_once(
         )
         ray_origins = translation + (candidate_rotation @ scaled_origins.T).T
         ray_directions = (candidate_rotation @ directions.T).T
-        residuals = np.linalg.norm(
-            np.cross(ray_directions, targets - ray_origins), axis=1
-        )
+        residuals = np.linalg.norm(np.cross(ray_directions, targets - ray_origins), axis=1)
         median = float(np.median(residuals))
         sigma = max(float(np.median(np.abs(residuals - median))) * 1.4826, 0.5)
         candidate_robust = np.minimum(1.0, (2.5 * sigma) / np.maximum(residuals, 1e-9))
@@ -389,14 +369,10 @@ def _expected_directions(
         if sample.fixation == "lens":
             expected.append(normalize_vector(-sample.raw_origin))
             continue
-        x_mm, y_mm = monitor.pixels_to_millimeters(
-            sample.target_x_px, sample.target_y_px
-        )
+        x_mm, y_mm = monitor.pixels_to_millimeters(sample.target_x_px, sample.target_y_px)
         target = np.asarray([x_mm, y_mm, 0.0], dtype=np.float64)
         target_camera = rotation.T @ (target - translation)
-        expected.append(
-            normalize_vector(target_camera - origin_scale * sample.raw_origin)
-        )
+        expected.append(normalize_vector(target_camera - origin_scale * sample.raw_origin))
     return np.asarray(expected, dtype=np.float64)
 
 
@@ -442,20 +418,15 @@ def _joint_refine_geometry(
         (
             np.ones(len(samples), dtype=np.float64),
             (states - initial_model.neutral_state) / initial_model.state_scale,
-            (raw_angles - initial_model.neutral_gaze_angles)
-            / initial_model.gaze_angle_scale,
+            (raw_angles - initial_model.neutral_gaze_angles) / initial_model.gaze_angle_scale,
         )
     )
-    screen_mask = np.asarray(
-        [sample.fixation == "screen" for sample in samples], dtype=bool
-    )
+    screen_mask = np.asarray([sample.fixation == "screen" for sample in samples], dtype=bool)
     targets = np.zeros((len(samples), 3), dtype=np.float64)
     for index, sample in enumerate(samples):
         if not screen_mask[index]:
             continue
-        x_mm, y_mm = monitor.pixels_to_millimeters(
-            sample.target_x_px, sample.target_y_px
-        )
+        x_mm, y_mm = monitor.pixels_to_millimeters(sample.target_x_px, sample.target_y_px)
         targets[index] = np.asarray([x_mm, y_mm, 0.0], dtype=np.float64)
 
     group_counts: dict[tuple[int, str, str, str], int] = {}
@@ -466,9 +437,7 @@ def _joint_refine_geometry(
         [
             max(sample.confidence, 0.05)
             * (5.0 if sample.fixation == "lens" else 1.0)
-            / group_counts[
-                (sample.repetition, sample.pose_key, sample.fixation, sample.target_key)
-            ]
+            / group_counts[(sample.repetition, sample.pose_key, sample.fixation, sample.target_key)]
             for sample in samples
         ],
         dtype=np.float64,
@@ -480,9 +449,7 @@ def _joint_refine_geometry(
     origin_scale = float(initial_scale)
     coefficients = initial_model.coefficients.copy()
     active_design_columns = [0] + [
-        column
-        for column in range(1, design.shape[1])
-        if float(np.ptp(design[:, column])) > 1e-4
+        column for column in range(1, design.shape[1]) if float(np.ptp(design[:, column])) > 1e-4
     ]
     active_coefficient_indices = [
         column * coefficients.shape[1] + axis
@@ -500,23 +467,17 @@ def _joint_refine_geometry(
         pitch = np.radians(raw_angles[:, 0] + correction[:, 0])
         yaw = np.radians(raw_angles[:, 1] + correction[:, 1])
         cosine = np.cos(pitch)
-        corrected = -np.column_stack(
-            (cosine * np.sin(yaw), np.sin(pitch), cosine * np.cos(yaw))
-        )
+        corrected = -np.column_stack((cosine * np.sin(yaw), np.sin(pitch), cosine * np.cos(yaw)))
         expected = -origins.copy()
         screen_camera = (
-            candidate_rotation.T
-            @ (targets[screen_mask] - candidate_translation).T
+            candidate_rotation.T @ (targets[screen_mask] - candidate_translation).T
         ).T - candidate_scale * origins[screen_mask]
         expected[screen_mask] = screen_camera
         expected /= np.maximum(np.linalg.norm(expected, axis=1, keepdims=True), 1e-9)
         return np.cross(corrected, expected) * (180.0 / math.pi)
 
     epsilons = np.asarray(
-        [0.05] * 3
-        + [1e-4] * 3
-        + [1e-4]
-        + [1e-3] * len(active_coefficient_indices),
+        [0.05] * 3 + [1e-4] * 3 + [1e-4] + [1e-3] * len(active_coefficient_indices),
         dtype=np.float64,
     )
     damping = 1e-3
@@ -553,9 +514,7 @@ def _joint_refine_geometry(
                 candidate_scale,
                 candidate_coefficients,
             )
-            columns.append(
-                ((shifted - base) * root_weights[:, None]).reshape(-1) / epsilon
-            )
+            columns.append(((shifted - base) * root_weights[:, None]).reshape(-1) / epsilon)
         jacobian = np.column_stack(columns)
         singular = np.linalg.svd(jacobian, compute_uv=False)
         condition = float(singular[0] / max(singular[-1], 1e-12))
@@ -578,9 +537,7 @@ def _joint_refine_geometry(
                 trial_scale,
                 trial_coefficients,
             )
-            trial_cost = float(
-                np.sum((trial * root_weights[:, None]) ** 2)
-            )
+            trial_cost = float(np.sum((trial * root_weights[:, None]) ** 2))
             if trial_cost < old_cost:
                 translation = trial_translation
                 rotation = trial_rotation
@@ -642,11 +599,7 @@ def fit_point_geometry(
             continue
         expected = normalize_vector(-sample.raw_origin)
         corrected = model.correct(sample.state, sample.raw_direction)
-        lens_errors.append(
-            math.degrees(
-                math.acos(float(np.clip(expected @ corrected, -1.0, 1.0)))
-            )
-        )
+        lens_errors.append(math.degrees(math.acos(float(np.clip(expected @ corrected, -1.0, 1.0)))))
     return PointGeometryFit(
         rotation,
         translation,
@@ -668,9 +621,7 @@ def _evaluate_screen_samples(
     for sample in samples:
         if sample.fixation != "screen":
             continue
-        x_mm, y_mm = monitor.pixels_to_millimeters(
-            sample.target_x_px, sample.target_y_px
-        )
+        x_mm, y_mm = monitor.pixels_to_millimeters(sample.target_x_px, sample.target_y_px)
         target = np.asarray([x_mm, y_mm, 0.0], dtype=np.float64)
         origin_camera = fit.origin_scale * sample.raw_origin
         direction_camera = fit.direction_model.correct(sample.state, sample.raw_direction)
@@ -680,9 +631,7 @@ def _evaluate_screen_samples(
     return np.asarray(errors, dtype=np.float64)
 
 
-def _evaluate_lens_samples(
-    fit: PointGeometryFit, samples: list[PointGeometrySample]
-) -> FloatArray:
+def _evaluate_lens_samples(fit: PointGeometryFit, samples: list[PointGeometrySample]) -> FloatArray:
     errors = []
     for sample in samples:
         if sample.fixation != "lens":
@@ -718,9 +667,7 @@ def run_point_geometry_experiment(
     split_scale = abs(first.origin_scale - second.origin_scale) / max(
         (first.origin_scale + second.origin_scale) * 0.5, 1e-9
     )
-    split_eye = float(
-        np.linalg.norm(first.eye_center_model_mm - second.eye_center_model_mm)
-    )
+    split_eye = float(np.linalg.norm(first.eye_center_model_mm - second.eye_center_model_mm))
     median_holdout = float(np.median(holdout))
     p95_holdout = float(np.percentile(holdout, 95.0))
     lens_p95 = float(np.percentile(lens_holdout, 95.0))
@@ -728,7 +675,9 @@ def run_point_geometry_experiment(
     fit_p95 = float(np.percentile(full.screen_residuals_mm, 95.0))
     reasons = []
     if split_translation > MAX_SPLIT_TRANSLATION_MM:
-        reasons.append(f"split translation {split_translation:.1f} > {MAX_SPLIT_TRANSLATION_MM:.0f} mm")
+        reasons.append(
+            f"split translation {split_translation:.1f} > {MAX_SPLIT_TRANSLATION_MM:.0f} mm"
+        )
     if split_rotation > MAX_SPLIT_ROTATION_DEG:
         reasons.append(f"split rotation {split_rotation:.2f} > {MAX_SPLIT_ROTATION_DEG:.1f} deg")
     if split_scale > MAX_SPLIT_SCALE_RELATIVE:
@@ -859,13 +808,25 @@ class PointGeometryExperimentStore:
                     [[sample.target_x_px, sample.target_y_px] for sample in samples],
                     dtype=np.float64,
                 ).reshape(-1, 2),
-                state=np.asarray([sample.state for sample in samples], dtype=np.float64).reshape(-1, 5),
-                raw_origin=np.asarray([sample.raw_origin for sample in samples], dtype=np.float64).reshape(-1, 3),
-                raw_direction=np.asarray([sample.raw_direction for sample in samples], dtype=np.float64).reshape(-1, 3),
-                head_rotation=np.asarray([sample.head_rotation for sample in samples], dtype=np.float64).reshape(-1, 3, 3),
-                head_translation=np.asarray([sample.head_translation for sample in samples], dtype=np.float64).reshape(-1, 3),
+                state=np.asarray([sample.state for sample in samples], dtype=np.float64).reshape(
+                    -1, 5
+                ),
+                raw_origin=np.asarray(
+                    [sample.raw_origin for sample in samples], dtype=np.float64
+                ).reshape(-1, 3),
+                raw_direction=np.asarray(
+                    [sample.raw_direction for sample in samples], dtype=np.float64
+                ).reshape(-1, 3),
+                head_rotation=np.asarray(
+                    [sample.head_rotation for sample in samples], dtype=np.float64
+                ).reshape(-1, 3, 3),
+                head_translation=np.asarray(
+                    [sample.head_translation for sample in samples], dtype=np.float64
+                ).reshape(-1, 3),
                 confidence=np.asarray([sample.confidence for sample in samples], dtype=np.float64),
-                timestamps_unix=np.asarray([sample.timestamp_unix for sample in samples], dtype=np.float64),
+                timestamps_unix=np.asarray(
+                    [sample.timestamp_unix for sample in samples], dtype=np.float64
+                ),
             )
         temporary.replace(path)
         return path

@@ -152,9 +152,7 @@ def _response_measurement(
     response_x = float(np.sum(weights * xx) / total)
     response_y = float(np.sum(weights * yy) / total)
     spread = float(
-        math.sqrt(
-            np.sum(weights * ((xx - response_x) ** 2 + (yy - response_y) ** 2)) / total
-        )
+        math.sqrt(np.sum(weights * ((xx - response_x) ** 2 + (yy - response_y) ** 2)) / total)
     )
     return response_x, response_y, float(snr), spread
 
@@ -344,9 +342,9 @@ class CornealReflectionRunStore:
         temporary = path.with_suffix(".tmp")
         payload = _json_safe(
             {
-            "version": 1,
-            "created_at": created.isoformat(),
-            **asdict(report),
+                "version": 1,
+                "created_at": created.isoformat(),
+                **asdict(report),
             }
         )
         temporary.write_text(

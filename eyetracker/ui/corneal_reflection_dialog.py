@@ -52,9 +52,7 @@ class CornealReflectionDialog(QDialog):
         self.language = language
         self.run_store = run_store or CornealReflectionRunStore()
         self._trials = [
-            (repetition, marker_key)
-            for repetition in range(2)
-            for marker_key in MARKER_POSITIONS
+            (repetition, marker_key) for repetition in range(2) for marker_key in MARKER_POSITIONS
         ]
         self._state_index = 0
         self._state_started = 0.0
@@ -128,9 +126,9 @@ class CornealReflectionDialog(QDialog):
         if self._reference_pose is None:
             self._reference_pose = current
             return True
-        return max(abs(value - reference) for value, reference in zip(current, self._reference_pose)) <= (
-            self._MAX_POSE_DELTA_DEG
-        )
+        return max(
+            abs(value - reference) for value, reference in zip(current, self._reference_pose)
+        ) <= (self._MAX_POSE_DELTA_DEG)
 
     def _collect(self, result: VisionResult) -> None:
         if not self._frame_is_stable(result):
@@ -324,11 +322,7 @@ class CornealReflectionResultDialog(QDialog):
                 else f"Camera stream: {report.source_width_px} × {report.source_height_px}; "
                 f"accepted eye crops: {report.accepted_frames}; rejected frames: {report.rejected_frames}"
             ),
-            (
-                "Размах позы yaw/pitch/roll: "
-                if russian
-                else "Pose span yaw/pitch/roll: "
-            )
+            ("Размах позы yaw/pitch/roll: " if russian else "Pose span yaw/pitch/roll: ")
             + ", ".join(_format_metric(value, "°") for value in report.pose_span_deg),
             "",
         ]
@@ -339,16 +333,20 @@ class CornealReflectionResultDialog(QDialog):
                     f"{eye_label}:",
                     f"  detections {eye.detected_fraction:.0%}; median SNR {_format_metric(eye.median_snr)}",
                     "  "
-                    + (
-                        "повторяемость"
-                        if russian
-                        else "repeatability"
-                    )
+                    + ("повторяемость" if russian else "repeatability")
                     + f" {_format_metric(eye.repeatability_source_px, ' source px')}; "
                     + f"affine holdout {_format_metric(eye.affine_holdout_px, ' crop px')}",
                     f"  2D span {_format_metric(eye.response_span_px, ' px')}; "
                     f"condition {_format_metric(eye.mapping_condition)}; "
-                    + ("НАБЛЮДАЕМ" if eye.observable and russian else "OBSERVABLE" if eye.observable else "нет" if russian else "no"),
+                    + (
+                        "НАБЛЮДАЕМ"
+                        if eye.observable and russian
+                        else "OBSERVABLE"
+                        if eye.observable
+                        else "нет"
+                        if russian
+                        else "no"
+                    ),
                     "",
                 ]
             )

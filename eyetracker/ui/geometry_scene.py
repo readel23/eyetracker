@@ -96,8 +96,7 @@ def _face_eye_points_world(
         ),
         camera_point_to_world(
             translation
-            + head_rotation
-            @ (FACE_CENTER_MODEL_MM + model_shift + np.asarray([0.0, 0.0, -70.0])),
+            + head_rotation @ (FACE_CENTER_MODEL_MM + model_shift + np.asarray([0.0, 0.0, -70.0])),
             monitor,
         ),
     )
@@ -312,13 +311,9 @@ class GeometrySceneCanvas(QWidget):
             for x, y in ((-70.0, -42.0), (70.0, -42.0), (70.0, 42.0), (-70.0, 42.0))
         ]
         for corner in far_corners:
-            self._line(
-                painter, camera, corner, "#7f1d1d" if rejected else "#7c611d", 1.0
-            )
+            self._line(painter, camera, corner, "#7f1d1d" if rejected else "#7c611d", 1.0)
         for start, end in zip(far_corners, far_corners[1:] + far_corners[:1], strict=True):
-            self._line(
-                painter, start, end, "#7f1d1d" if rejected else "#7c611d", 1.0
-            )
+            self._line(painter, start, end, "#7f1d1d" if rejected else "#7c611d", 1.0)
 
     def _paint_live_geometry(self, painter: QPainter) -> None:
         result = self.result
@@ -371,9 +366,7 @@ class GeometrySceneCanvas(QWidget):
             self._dot(painter, stable_hit, "#f59e0b", 5.0)
             self._label(painter, stable_hit, self._tr("STABILIZED"), "#fcd34d")
 
-        face_points = _face_eye_points_world(
-            result, self.monitor, self.eye_center_model_mm
-        )
+        face_points = _face_eye_points_world(result, self.monitor, self.eye_center_model_mm)
         if face_points is not None:
             face, left_eye, right_eye, head_forward = face_points
             self._dot(painter, face, "#c4b5fd", 17.0)
@@ -412,9 +405,7 @@ class GeometrySceneCanvas(QWidget):
             self._label(painter, endpoint, self._tr(label), color)
 
         point = result.screen_point
-        experimental = self.monitor.camera_geometry_source.startswith(
-            "experimental-point-bundle"
-        )
+        experimental = self.monitor.camera_geometry_source.startswith("experimental-point-bundle")
         if point is not None and point.calibrated and not experimental:
             corrected_x_mm, corrected_y_mm = self.monitor.pixels_to_millimeters(
                 point.corrected_x, point.corrected_y
@@ -637,9 +628,7 @@ class GeometrySceneDialog(QDialog):
                     self._tr(
                         "Experimental point-only geometry: known screen targets and direct lens fixations across independent head poses."
                     ),
-                    self._tr(
-                        f"Candidate is {verdict}; it has not replaced the working profile."
-                    ),
+                    self._tr(f"Candidate is {verdict}; it has not replaced the working profile."),
                     self._tr(
                         "The cyan FINAL and white DISPLAY points are hidden because they belong to the working screen calibration, not this candidate."
                     ),
@@ -720,9 +709,7 @@ class GeometrySceneDialog(QDialog):
                     *per_eye_lines,
                 ]
             )
-            face_points = _face_eye_points_world(
-                result, monitor, self.eye_center_model_mm
-            )
+            face_points = _face_eye_points_world(result, monitor, self.eye_center_model_mm)
             if face_points is not None:
                 face, left_eye, right_eye, head_forward = face_points
                 raw_translation = result.head_pose.translation_vector

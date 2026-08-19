@@ -99,16 +99,18 @@ def _synthetic_samples(
                         np.asarray([0.0, -5.0, 610.0])
                         + translation_delta
                         + np.asarray(
-                            [0.35 * math.sin(phase), 0.25 * math.cos(phase), 0.2 * math.sin(phase * 0.7)]
+                            [
+                                0.35 * math.sin(phase),
+                                0.25 * math.cos(phase),
+                                0.2 * math.sin(phase * 0.7),
+                            ]
                         )
                     )
                     eye_origin = head_translation + head_rotation @ EYE_CENTER_MODEL_MM
                     if fixation == "lens":
                         expected = _unit(-eye_origin)
                     else:
-                        target_camera = camera_rotation.T @ (
-                            target_monitor - geometry_translation
-                        )
+                        target_camera = camera_rotation.T @ (target_monitor - geometry_translation)
                         expected = _unit(target_camera - origin_scale * eye_origin)
                     state = np.asarray(
                         [

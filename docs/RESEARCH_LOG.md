@@ -1,5 +1,8 @@
 # Research log
 
+Update legend: entries are appended under their original date; a later same-day
+addition is marked "(continued)" rather than backdated as a new entry.
+
 This log tracks research-cycle findings (Observation -> Hypothesis -> Experiment ->
 Benchmark -> Decision) that are not appropriate for `docs/ACCEPTANCE.md` (which
 tracks V1 feature acceptance evidence, not ongoing research). Newest entries first.
@@ -276,3 +279,125 @@ approval"), the following are flagged but not yet acted on:
 Rollback plan for all of the above: every change will be a separate git commit on top
 of baseline commit `96f0423`; `benchmarks.regression_suite` against recorded runs is
 the promotion gate, per the project's existing workflow.
+
+## 2026-08-19 (continued) — approval received; noise-amplification mechanism found; first safe cleanup landed
+
+User reviewed the audit above and gave blanket approval to proceed with all of it
+("делай все то что считаешь нужным"), while the project's own anti-self-deception
+rules (no leakage, no hidden smoothing, no magic numbers, benchmark is judge) remain
+in force and were not waived. Continued the same research cycle before touching
+anything architectural.
+
+### Finding 7 — the ray-space noise amplification (Finding 2) is fully attributable to one stage, and the mechanism is understood
+
+`gaze/ray_corrector.py`'s `ChainedRayCorrector` stores each stage independently
+serialized, so the two stages recorded for the analyzed session
+(`personal-gaze-ray` then `pose-consistent-ray`) could be applied one at a time to
+the same recorded RAW rays. Result (P90 screen-px jitter, median across 9 targets):
+
+```
+raw:                      21.2 px
++ personal-gaze-ray:      31.0 px   (x1.46)
++ pose-consistent-ray:    29.8 px   (x0.96 vs previous stage; net x1.40 vs raw)
+```
+
+`PersonalGazeRayCorrector` (`gaze/personal_calibration.py:114-341`) is the entire
+source of the amplification; `PoseConsistentRayCorrector` is neutral-to-slightly-
+beneficial. Reading `personal_calibration.py:236-260`: this stage fits a plain
+weighted least-squares affine (degree 1) or quadratic (degree 2) map from the raw
+ETH-XGaze `(pitch, yaw)` angle to the angle implied by the true fixation target,
+`corrected = M @ standardized(raw_angle) + b`. This is not a bug: appearance-based
+gaze regressors are known to under-predict the true angular range (regression-to-
+the-mean, worse at larger angles), so a correct personal correction *must* have
+gain `>1` in some directions to map the compressed prediction back to the true
+range — and any per-frame noise riding on the raw angle gets multiplied by that same
+gain. The 1.40-1.46x figure is consistent with this being a real, close-to-minimal
+consequence of correcting real angular compression with a linear model, not an
+implementation defect.
+
+Practical implication: the highest-leverage lever is not "fix the corrector" (it is
+doing the right thing) but **reducing the raw angular noise before it reaches this
+gain stage**.
+
+### Experiment — causal pre-smoothing of the raw ray before ray-space correction
+
+Hypothesis: a short causal median filter (last N frames) on the raw gaze *direction*,
+inserted between the neural estimator and `PersonalGazeRayCorrector`, should reduce
+jitter roughly proportionally, since head pose is already near-static during a
+fixation (Finding 2: 0.13 deg / 0.5 mm P90) and the RAW angle jitter is the
+dominant noise term.
+
+Tested offline (no pipeline code touched) on the same recorded session: for each of
+the 9 validation targets, replayed the frames in true chronological order
+(`validation_timestamps_unix`), applied a causal running-median over the last N raw
+direction vectors, then ran the *existing, already-fitted* two-stage ray corrector
+on the smoothed direction, and remeasured P90 screen-px jitter after correction:
+
+| N (frames) | added lag @30fps | corrected P90 px |
+|---|---|---|
+| 1 (baseline) | 0 ms | 29.8 |
+| 2 | 33 ms | 29.1 |
+| 3 | 66 ms | 26.8 |
+| 4 | 99 ms | 26.3 |
+| 5 | 132 ms | 26.9 |
+| 7 | 198 ms | 26.2 |
+
+Honest result: real but modest (~12-14% reduction), plateauing around N=4 (~100ms
+added lag). This means the raw angular jitter is **not** predominantly fast,
+independent per-frame noise that a short median filter fully removes — a
+significant fraction is either slower-scale drift within the ~0.45s collection
+window (which a 100-200ms causal window cannot catch) or something a median filter
+on the direction vector doesn't address at all. This is evidence, not proof, of a
+non-trivial residual noise source — exactly why Follow-up 1 (live rigid-target vs.
+live-eye comparison) is needed to separate physiological microsaccades from
+image/model over-sensitivity, rather than assuming pre-smoothing alone would solve
+Finding 2.
+
+**Decision: do not ship this pre-smoothing change yet.** Two reasons, both direct
+applications of the project's own rules: (1) the effect size is modest and was only
+validated against a corrector *fitted on unsmoothed training data* — a fair
+production test requires the training data to pass through the same smoothing before
+fitting `PersonalGazeRayCorrector`, which has not been tested; (2) any temporal
+smoothing inserted before what the system currently records as the "RAW ray" must
+not silently become the new definition of "raw" in recorded diagnostics — the
+project's rules explicitly forbid "smoothing that hides real spatial error", and
+`neural_raw_gaze_directions` is exactly the field this and future audits depend on
+being the true, unsmoothed per-frame model output. If implemented, it must be its own
+clearly separate, independently recorded stage. Flagged as a promising but
+not-yet-production-ready candidate.
+
+### Housekeeping — profile inspection and first dead-code removal
+
+Checked the actual on-disk profile (`%LOCALAPPDATA%\OpenGaze\profiles\default.json`)
+before deleting anything: current active model chain is `head-pose-compensated` ->
+`dense-ray-appearance`, no `ray_corrector` currently active; the pre-replay backup
+profile uses `physical-ray`. Neither references any of the fully-orphaned model
+types, so removing them cannot break a profile currently on this machine.
+
+Re-checked reachability more precisely than the initial audit: `blend_model.py`,
+`expression_model.py`, `local_appearance_model.py`, and
+`model.py`'s `PolynomialRidgeCalibrationModel` (as `"ridge-safe"`) are **not** fully
+dead — they remain reachable through `comparison.py`'s `MODEL_FACTORIES`, which
+backs the legitimate, documented offline tools (`benchmarks.compare_calibration`,
+`ui/benchmark_dialog.py`, `evaluation/regression.py`'s inner-CV refit) and even have
+dedicated round-trip tests. These were **not** touched. `rbf_model.py`/`mlp_model.py`
+are similarly still exported from `calibration/__init__.py.__all__` and have their
+own serialization tests, so removing them is a slightly larger, deliberate API change
+rather than pure dead-code deletion — deferred to a follow-up, not done today.
+
+`calibration/training.py` (`fit_personal_model`) is different: grep across the entire
+tree (code, tests, docs, `pyproject.toml`) found zero references anywhere except the
+file itself. Fully redundant with `comparison.py:fit_best_calibration_model`, which
+supersedes it. Deleted. Full test suite (322 tests) and `ruff check`/`ruff format`
+pass after removal.
+
+### Next up
+
+Proceeding next to: (a) recording which automatic-geometry path (A/B/fallback) was
+actually used, and adding per-frame solvePnP/landmark evidence to benchmark-run
+bundles (Follow-up 2/3) — this is the load-bearing instrumentation gap blocking a
+real (not just code-level) test of Finding 4, and touches `calibration_dialog.py` and
+the run-store schema, so it is being scoped and implemented carefully rather than
+rushed. Bigger architectural items (Finding 4 fix, duplicate pose-correction
+collapse, eye-anchor personalization) follow after that, each as its own
+benchmark-gated change.

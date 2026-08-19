@@ -105,9 +105,7 @@ class BenchmarkErrorMap(QWidget):
         line_pen = QPen(QColor(248, 250, 252, 205), 1.5)
         for observation in self.observations:
             target, _ = self.screen_to_canvas(observation.target.x, observation.target.y)
-            predicted, _ = self.screen_to_canvas(
-                observation.predicted_x, observation.predicted_y
-            )
+            predicted, _ = self.screen_to_canvas(observation.predicted_x, observation.predicted_y)
             painter.setPen(line_pen)
             painter.drawLine(target, predicted)
 
@@ -180,9 +178,7 @@ class BenchmarkResultDialog(QDialog):
         hint.setWordWrap(True)
         root.addWidget(hint)
 
-        self.error_map = BenchmarkErrorMap(
-            observations, monitor, language=language, parent=self
-        )
+        self.error_map = BenchmarkErrorMap(observations, monitor, language=language, parent=self)
         root.addWidget(self.error_map, 1)
 
         detail_label = QLabel(details)

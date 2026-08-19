@@ -278,8 +278,7 @@ class CalibrationRunStore:
                         "eye-origin-parallax",
                     ]
                     if monitor.camera_geometry_source.startswith("measured-mount+")
-                    else
-                    (
+                    else (
                         [
                             "guided-opposite-translations",
                             "screen-facing-head-pose",

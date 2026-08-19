@@ -100,7 +100,9 @@ def analyze(path: str, min_frames: int = 4) -> None:
     print(header)
     print("-" * len(header))
 
-    columns = {name: [] for name in ("lmk", "rot", "trans", "raw_deg", "raw_px", "corr_deg", "corr_px")}
+    columns = {
+        name: [] for name in ("lmk", "rot", "trans", "raw_deg", "raw_px", "corr_deg", "corr_px")
+    }
 
     def fmt(value: float | None) -> str:
         return "n/a" if value is None else f"{value:.3f}" if value < 100 else f"{value:.1f}"
@@ -117,7 +119,9 @@ def analyze(path: str, min_frames: int = 4) -> None:
             lmk_jit = _p90(np.linalg.norm(centroid - np.median(centroid, axis=0), axis=1))
         if rotations is not None:
             rot_jit = _p90(
-                np.degrees(np.linalg.norm(rotations[mask] - np.median(rotations[mask], axis=0), axis=1))
+                np.degrees(
+                    np.linalg.norm(rotations[mask] - np.median(rotations[mask], axis=0), axis=1)
+                )
             )
         if translations is not None:
             trans_jit = _p90(
@@ -137,13 +141,17 @@ def analyze(path: str, min_frames: int = 4) -> None:
             corr_px = _p90(np.linalg.norm(corr_screen - np.median(corr_screen, axis=0), axis=1))
 
         print(
-            f"{str(target):>18} {region:>13} {int(mask.sum()):>3} | {fmt(lmk_jit):>7} {fmt(rot_jit):>8} "
+            f"{target!s:>18} {region:>13} {int(mask.sum()):>3} | {fmt(lmk_jit):>7} {fmt(rot_jit):>8} "
             f"{fmt(trans_jit):>9} | {fmt(raw_ang):>8} {fmt(raw_px):>7} | {fmt(corr_ang):>9} {fmt(corr_px):>8}"
         )
         for name, value in (
-            ("lmk", lmk_jit), ("rot", rot_jit), ("trans", trans_jit),
-            ("raw_deg", raw_ang), ("raw_px", raw_px),
-            ("corr_deg", corr_ang), ("corr_px", corr_px),
+            ("lmk", lmk_jit),
+            ("rot", rot_jit),
+            ("trans", trans_jit),
+            ("raw_deg", raw_ang),
+            ("raw_px", raw_px),
+            ("corr_deg", corr_ang),
+            ("corr_px", corr_px),
         ):
             if value is not None:
                 columns[name].append(value)
@@ -160,7 +168,11 @@ def analyze(path: str, min_frames: int = 4) -> None:
         ("corr_px", "ray-space corrected screen", "px"),
     ):
         values = columns[name]
-        print(f"  {label:38s}{np.median(values):.3f} {unit}" if values else f"  {label:38s}n/a (not recorded in this run)")
+        print(
+            f"  {label:38s}{np.median(values):.3f} {unit}"
+            if values
+            else f"  {label:38s}n/a (not recorded in this run)"
+        )
     if columns["raw_px"] and columns["corr_px"]:
         amplification = np.median(columns["corr_px"]) / max(np.median(columns["raw_px"]), 1e-9)
         print(f"  correction-stage noise amplification factor: {amplification:.2f}x")
