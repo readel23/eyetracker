@@ -1093,3 +1093,55 @@ def test_late_recenter_accepts_large_uniform_vertical_drift_with_confirmation(
     assert np.asarray(dialog._model.offset_px) == pytest.approx([80.0, -190.0])
     dialog.reject()
     app.processEvents()
+
+
+def test_head_correction_still_runs_after_the_physical_ray_was_stabilized(
+    monkeypatch,
+) -> None:
+    """Accepting the physical-ray fix used to skip screen-space head
+    correction outright, on the reasoning that two corrections for one
+    physical cause should not stack. A real session showed the ray fix
+    leaves a large pose-dependent residual behind (459 -> 59 px on its own
+    centre metric, yet still +50/+33 px of yaw-driven drift on the
+    left/right pose steps), so the skip suppressed a correction that had
+    real remaining error to remove. _apply_ray_corrector_to_captured_data
+    re-projects the pose-benchmark frames through the accepted corrector,
+    so the refinement fits the residual rather than stale features, and
+    should_accept_pose_refinement still gates it bidirectionally.
+    """
+    app = QApplication.instance() or QApplication([])
+    model = SimpleNamespace(comparison_results=[])
+    pipeline = _FakePipeline(model)
+    dialog = CalibrationDialog(_FakeTracker(pipeline), _monitor())  # type: ignore[arg-type]
+    dialog._model = model
+    dialog._validation_metrics = _metrics()
+    target = CalibrationTarget(900.0, 500.0, "center")
+    observations = [ValidationObservation(target, 905.0, 504.0, 600.0)]
+    dialog.validation = SimpleNamespace(geometry_samples=[], observations=observations)
+    dialog.pose_benchmark = SimpleNamespace(
+        training_frames=[],
+        held_out_frames=[],
+        training_samples=[],
+        target=target,
+        errors={},
+    )
+    # Skip the one-time stabilization/geometry block: this test is about what
+    # happens *after* a ray correction was already accepted.
+    dialog._pose_base_model = model
+    dialog._pose_base_metrics = dialog._validation_metrics
+    dialog._pose_base_observations = list(observations)
+    dialog.ray_stabilization_accepted = True
+
+    calls: list[bool] = []
+
+    def _record() -> tuple[dict[str, float], dict[str, float]]:
+        calls.append(True)
+        return {}, {}
+
+    monkeypatch.setattr(dialog, "_decide_pose_refinement", _record)
+
+    dialog._finish_pose_benchmark()
+
+    assert calls == [True]
+    dialog.reject()
+    app.processEvents()

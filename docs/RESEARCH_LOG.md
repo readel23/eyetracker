@@ -1606,3 +1606,102 @@ Added `depth_mm` to `IntrinsicsObservation` (schema v17, NaN-filled fallback for
 
 1. Record 1-2 fresh calibrations with the updated instruction so real near/far-covered intrinsics observations exist.
 2. Only then implement the bundle-adjustment solver itself (joint fx/fy + per-frame pose + face_scale, iris diameter as an uncertainty-weighted prior, existing solver kept intact as a fallback/comparison baseline) and compare against the existing solver on physical consistency, per the user's evaluation criteria -- not yet done.
+
+---
+
+## Entry: near/far protocol delivered the distance fix; residual drift is now yaw-dominated, and screen-space head correction was being skipped by construction
+
+### Result of the near/far capture change
+
+First session recorded with the new "lean closer then farther" instruction
+(`calibration-20260820-071819-274345.npz`):
+
+* Recorded depth spread **68mm**, vs 16-42mm across all 16 prior sessions --
+  the protocol change worked, and the recorded `depth_mm` (v17) agrees with an
+  independent solvePnP re-derivation (67mm), so the new field is trustworthy.
+* Eye-center distance **702mm vs ~690mm tape = +1.7%**, the best full-session
+  absolute distance yet (prior sessions: -7.8%, -13%). fx/fy 1532.9/1459.8,
+  face_scale 0.890.
+
+This substantially delivers what bundle adjustment was proposed to fix. BA's
+remaining justification is fx *stability* (historical range 1286-1681 on one
+camera), which needs 1-2 more depth-covered sessions to assess -- if fx is now
+stable session-to-session, BA is not worth its complexity; if it still swings,
+it is. Deliberately not implementing it before that evidence exists.
+
+### Where the error actually lives now
+
+Pose-step errors, centre-relative (centre itself 24.6 px):
+
+```
+yaw     left  +49.6   right +32.9     <- dominant
+pitch   up    +37.2   down   +8.6
+transl  left  +18.8   right +17.9   up +19.8   down  +9.8
+depth   near  +29.1   far   +36.0     <- second worst, and unreported by the user
+```
+
+This matches the user's own unprompted description ("X/Y motion and up/down
+barely move the point now; left/right still deviates a little") -- with one
+addition they did not notice: near/far translation is the second-largest
+residual, plausibly just because leaning in and out is a less natural motion
+to self-observe than turning.
+
+Note the interaction: this session's motion was much wider than the previous
+one (yaw 56.7 vs 41.1 deg, translation X 252 vs 193 mm), because the new
+depth instruction induces more movement. Geometry improved, but final median
+error rose (45 px vs 27 px) even though RAW was slightly *better* (49 vs 55
+px) -- i.e. the screen model had to fit a wider pose range while yaw leakage
+is still uncorrected, so the wider capture hurts the mapping fit more than it
+helps. The two effects are coupled; this is a hypothesis, not yet a
+measurement.
+
+### Found: the two pose corrections were mutually exclusive by construction
+
+`_finish_pose_benchmark` (`calibration_dialog.py`) ran
+`_decide_pose_refinement()` only in an `else` branch: accepting the physical
+ray stabilization skipped screen-space head correction entirely, reporting
+"skipped because the physical ray was stabilized first". The intent was sound
+-- avoid stacking two corrections for one physical cause, the same
+redundant-correction anti-pattern documented earlier in this log for
+`camera_extrinsics.py`. But this session shows the ray fix does *not* fully
+remove pose dependence: it improved its own centre metric 459 -> 59 px and was
+accepted, yet left the +49.6/+32.9 px yaw drift above completely unaddressed,
+because the only mechanism that could have targeted it was skipped by
+construction rather than by measurement.
+
+Checked the obvious reason such a skip might be load-bearing -- stale features
+-- and it is not: `_apply_ray_corrector_to_captured_data` re-projects
+`pose_benchmark.training_frames`, `held_out_frames` and `training_samples`
+through the accepted corrector, so a refinement fitted afterwards sees the
+post-stabilization residual, not pre-correction features.
+
+### Fix
+
+Removed the either/or. `_decide_pose_refinement()` now always runs; its
+existing bidirectional gate (`should_accept_pose_refinement`: improvement
+required on both passes, no spatial regression beyond tolerance, candidate max
+error and drift within 1.05x of baseline) decides whether the second
+correction is redundant, instead of the question being settled by control
+flow. A genuinely redundant correction still cannot reach the model. Removed
+the now-orphaned translation string.
+
+### Verification
+
+Neither `ray_stabilization_accepted` nor `pose_refinement_accepted` had any
+test coverage in the dialog -- this behaviour change passed the whole suite
+untouched, which is itself the gap. Added
+`test_head_correction_still_runs_after_the_physical_ray_was_stabilized`,
+which sets the stabilization flag and asserts the refinement is attempted
+(under the previous control flow the call site was in the skipped `else`
+branch, so the recorded call list would be empty). 343 tests pass (1 new).
+
+### Next
+
+1. Live: confirm the head correction is now attempted after ray stabilization,
+   and whether its bidirectional gate accepts or rejects it on real data. Both
+   outcomes are informative -- acceptance should cut the yaw residual;
+   rejection means the residual is not learnable in screen space and the fix
+   belongs in the ray corrector's own yaw model.
+2. Unaddressed: near/far drift (+29/+36 px), newly identified here.
+3. BA remains deferred pending 1-2 more depth-covered sessions to judge fx
+   stability, per the reasoning above.

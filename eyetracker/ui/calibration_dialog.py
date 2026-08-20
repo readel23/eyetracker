@@ -1633,33 +1633,24 @@ class CalibrationDialog(QDialog):
             self.validation.observations = list(self._pose_base_observations)
             self.pose_refinement_accepted = None
             self.tracker.pipeline.set_calibration_model(self._model)
-        if self.ray_stabilization_accepted:
-            training_errors, training_drifts = pose_metrics_for_model(
-                self.pose_benchmark.training_frames,
-                self._model,
-                self.pose_benchmark.target,
-            )
-            selection_errors, selection_drifts = pose_metrics_for_model(
-                self.pose_benchmark.held_out_frames,
-                self._model,
-                self.pose_benchmark.target,
-            )
-            keys = training_errors.keys() | selection_errors.keys()
-            errors = {
-                key: max(training_errors.get(key, 0.0), selection_errors.get(key, 0.0))
-                for key in keys
-            }
-            drift_keys = training_drifts.keys() | selection_drifts.keys()
-            pose_drifts = {
-                key: max(training_drifts.get(key, 0.0), selection_drifts.get(key, 0.0))
-                for key in drift_keys
-            }
-            self.pose_refinement_accepted = False
-            self.pose_refinement_note = self._tr(
-                "Screen-space head correction was skipped because the physical ray was stabilized first."
-            )
-        else:
-            errors, pose_drifts = self._decide_pose_refinement()
+        # Ray stabilization and screen-space head correction used to be
+        # either/or: accepting the physical-ray fix skipped this step entirely,
+        # to avoid stacking two corrections for one physical cause. Measurement
+        # on a real session (docs/RESEARCH_LOG.md) shows the ray fix leaves a
+        # large pose-dependent residual behind -- 459 -> 59 px on its own
+        # centre metric, yet still +50/+33 px of yaw-driven drift on the
+        # left/right pose steps -- so the skip was leaving a real error
+        # unaddressed rather than preventing a redundant one.
+        #
+        # Running both is safe here specifically because
+        # _apply_ray_corrector_to_captured_data re-projects the pose-benchmark
+        # frames through the accepted corrector, so _decide_pose_refinement
+        # fits the post-stabilization *residual* rather than stale
+        # pre-correction features. Its own bidirectional gate
+        # (should_accept_pose_refinement) then rejects the candidate unless it
+        # improves both passes without a spatial regression, so a genuinely
+        # redundant second correction still cannot reach the model.
+        errors, pose_drifts = self._decide_pose_refinement()
         retry_candidates = {
             key: error
             for key, error in errors.items()

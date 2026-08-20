@@ -384,7 +384,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "Head-movement refinement reduced held-out pose drift and was applied.": "Уточнение при движении головы уменьшило дрейф на контрольных кадрах и было применено.",
         "Head-movement refinement passed a fresh independent motion check and was applied.": "Уточнение при движении головы прошло новый независимый контрольный проход и было применено.",
         "Head-movement refinement passed bidirectional two-pass validation and was applied.": "Уточнение при движении головы прошло двустороннюю проверку на двух проходах и было применено.",
-        "Screen-space head correction was skipped because the physical ray was stabilized first.": "Экранная коррекция движения головы пропущена: сначала был стабилизирован физический луч.",
         "Physical RAW gaze ray was stabilized before screen calibration": "Физический луч взгляда RAW стабилизирован до экранной калибровки",
         "Physical ray was refitted after the accepted camera-position update.": "Физический луч заново рассчитан после принятого изменения положения камеры.",
         "Camera position was rejected because physical ray stabilization was not repeatable after the change.": "Новое положение камеры отклонено: после его изменения стабилизация физического луча не прошла повторную проверку.",
