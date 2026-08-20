@@ -551,8 +551,22 @@ class PoseRobustnessSession:
     def __init__(
         self,
         monitor: MonitorGeometry,
-        settle_seconds: float = 0.25,
-        collect_seconds: float = 0.40,
+        # Doubled from 0.25/0.40s for the same reason the main calibration
+        # session's window was doubled (calibration_dialog.py, "Doubled from
+        # 0.45s"): RAW gaze noise is temporally correlated over ~250-300ms
+        # (docs/RESEARCH_LOG.md, Finding 9), so FAST_POSE_PROTOCOL's short
+        # window under-averages each held pose. This directly affects
+        # HeadPoseCompensatedCalibrationModel's bidirectional cross-pass gate
+        # (calibration_dialog.py's should_accept_pose_refinement path): if
+        # the two passes disagree because each is a noisy, under-averaged
+        # sample rather than because the underlying pose-leakage pattern is
+        # itself unstable, the gate correctly rejects a correction that a
+        # better-averaged capture might have passed. Needs end-to-end
+        # validation via a fresh calibration once a camera is available, not
+        # just this reasoning by analogy -- same caveat as the main session's
+        # own doubling.
+        settle_seconds: float = 0.50,
+        collect_seconds: float = 0.80,
         min_samples: int = 8,
         min_confidence: float = CALIBRATION_FRAME_MIN_CONFIDENCE,
         prior_center_motion_samples: Sequence[CalibrationSample] = (),
@@ -608,6 +622,22 @@ class PoseRobustnessSession:
         self._pitch_convention_evidence: list[float] = []
         self._last_yaw_convention_delta: float | None = None
         self._last_pitch_convention_delta: float | None = None
+        # "left"/"up" lock the sign convention from whatever consistent
+        # excursion they see, trusting that the user actually moved the
+        # instructed physical direction -- there is no way to tell a
+        # correctly-signed backend convention from a user who moved the
+        # wrong way during that specific leg. "right"/"down" independently
+        # confirm: their own raw excursion sign must be the *opposite* of
+        # the leg that locked the convention (that's what moving the
+        # opposite instructed direction means). If it instead matches,
+        # both legs measured the same physical direction and the convention
+        # cannot be trusted for this session.
+        self._yaw_convention_confirm_evidence: list[float] = []
+        self._pitch_convention_confirm_evidence: list[float] = []
+        self._last_yaw_confirm_delta: float | None = None
+        self._last_pitch_confirm_delta: float | None = None
+        self.yaw_convention_conflict = False
+        self.pitch_convention_conflict = False
         self._neutral_pose_noise_deg = np.asarray([0.5, 0.5], dtype=np.float64)
         self._neutral_translation_noise_mm = np.asarray([1.0, 1.0, 1.0], dtype=np.float64)
         self.reused_center_motion_count = self._reuse_center_motion_training(
@@ -808,6 +838,25 @@ class PoseRobustnessSession:
                 if abs(yaw_delta) < yaw_detection:
                     self._yaw_convention_evidence.clear()
                     self._last_yaw_convention_delta = None
+        if (
+            self.step.key == "right"
+            and self._yaw_convention != 0.0
+            and not self.yaw_convention_conflict
+        ):
+            if abs(yaw_delta) >= yaw_detection and yaw_delta != self._last_yaw_confirm_delta:
+                self._last_yaw_confirm_delta = yaw_delta
+                self._yaw_convention_confirm_evidence.append(math.copysign(1.0, yaw_delta))
+                self._yaw_convention_confirm_evidence = self._yaw_convention_confirm_evidence[-3:]
+                if (
+                    len(self._yaw_convention_confirm_evidence) == 3
+                    and len(set(self._yaw_convention_confirm_evidence)) == 1
+                    and self._yaw_convention_confirm_evidence[-1] == -self._yaw_convention
+                ):
+                    self.yaw_convention_conflict = True
+            else:
+                if abs(yaw_delta) < yaw_detection:
+                    self._yaw_convention_confirm_evidence.clear()
+                    self._last_yaw_confirm_delta = None
         if self.step.key == "up" and self._pitch_convention == 0.0:
             if (
                 abs(pitch_delta) >= pitch_detection
@@ -825,6 +874,30 @@ class PoseRobustnessSession:
                 if abs(pitch_delta) < pitch_detection:
                     self._pitch_convention_evidence.clear()
                     self._last_pitch_convention_delta = None
+        if (
+            self.step.key == "down"
+            and self._pitch_convention != 0.0
+            and not self.pitch_convention_conflict
+        ):
+            if (
+                abs(pitch_delta) >= pitch_detection
+                and pitch_delta != self._last_pitch_confirm_delta
+            ):
+                self._last_pitch_confirm_delta = pitch_delta
+                self._pitch_convention_confirm_evidence.append(math.copysign(1.0, pitch_delta))
+                self._pitch_convention_confirm_evidence = (
+                    self._pitch_convention_confirm_evidence[-3:]
+                )
+                if (
+                    len(self._pitch_convention_confirm_evidence) == 3
+                    and len(set(self._pitch_convention_confirm_evidence)) == 1
+                    and self._pitch_convention_confirm_evidence[-1] == -self._pitch_convention
+                ):
+                    self.pitch_convention_conflict = True
+            else:
+                if abs(pitch_delta) < pitch_detection:
+                    self._pitch_convention_confirm_evidence.clear()
+                    self._last_pitch_confirm_delta = None
         canonical_yaw = neutral_yaw + yaw_delta * (self._yaw_convention or 1.0)
         canonical_pitch = neutral_pitch + pitch_delta * (self._pitch_convention or 1.0)
         scaled_head_x = neutral_x + (head_x - neutral_x) * self._translation_scale

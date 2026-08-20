@@ -306,6 +306,65 @@ def test_pose_tilt_learns_mirrored_pitch_convention_from_instructed_up() -> None
     assert not session.accepts(2.0, 8.0)
 
 
+def test_pose_tilt_flags_conflict_when_down_moves_the_same_way_as_up() -> None:
+    """"up" locks its sign convention trusting that the user actually tilted
+    up; there is no way to tell a mirrored backend from a user who tilted
+    down instead during that specific instruction. "down" cross-checks: its
+    own excursion must be the opposite sign of whatever "up" measured. If
+    the user (or a confusing on-screen instruction) makes both legs move the
+    same physical way -- exactly what a user reported after a live session,
+    "up counted as down and down counted as up" -- every canonical pitch
+    this session derives from the locked convention is unreliable, and
+    pitch_convention_conflict must say so instead of silently misreading
+    every later up/down/shift-up/shift-down frame.
+    """
+    session = PoseRobustnessSession(MonitorGeometry.from_config(ScreenConfig()), settle_seconds=0.0)
+    session.neutral_pose = (2.0, -1.0)
+    session.neutral_translation = (0.0, 0.0, 600.0)
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "up"
+    )
+    assert not session.accepts(2.0, 8.0)
+    assert not session.accepts(2.0, 8.1)
+    assert session.accepts(2.0, 7.9)
+    assert session._pitch_convention == -1.0
+    assert not session.pitch_convention_conflict
+
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "down"
+    )
+    # Same sign, same direction as "up" measured -- the user did not tilt
+    # the opposite way this time.
+    session.accepts(2.0, 8.0)
+    session.accepts(2.0, 8.1)
+    session.accepts(2.0, 7.9)
+
+    assert session.pitch_convention_conflict
+
+
+def test_pose_turn_flags_conflict_when_right_moves_the_same_way_as_left() -> None:
+    session = PoseRobustnessSession(MonitorGeometry.from_config(ScreenConfig()), settle_seconds=0.0)
+    session.neutral_pose = (2.0, -1.0)
+    session.neutral_translation = (0.0, 0.0, 600.0)
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "left"
+    )
+    assert not session.accepts(12.0, -1.0)
+    assert not session.accepts(12.1, -1.0)
+    assert session.accepts(11.9, -1.0)
+    assert session._yaw_convention == -1.0
+    assert not session.yaw_convention_conflict
+
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "right"
+    )
+    session.accepts(12.0, -1.0)
+    session.accepts(12.1, -1.0)
+    session.accepts(11.9, -1.0)
+
+    assert session.yaw_convention_conflict
+
+
 def test_pose_turn_reports_exact_reason_when_a_frame_is_rejected() -> None:
     session = PoseRobustnessSession(MonitorGeometry.from_config(ScreenConfig()))
     session.neutral_pose = (0.0, 0.0)
@@ -450,12 +509,26 @@ def test_pose_session_splits_training_and_held_out_frames() -> None:
     sequence = 0
     now = session._phase_started
     while not session.complete:
-        yaw, pitch, head_x, head_y, head_z, openness = poses[session.step.key]
+        step_key = session.step.key
+        yaw, pitch, head_x, head_y, head_z, openness = poses[step_key]
         now += 1.0
         session.update(None, now=now)
-        for _ in range(10):
+        # More ticks than min_samples, spanning comfortably past
+        # collect_seconds, so the step-advance boundary (both elapsed >=
+        # collect_seconds and count >= min_samples) lands cleanly on the
+        # min_samples-th tick regardless of the current collect_seconds
+        # tuning, instead of coinciding with it by coincidence. Breaks as
+        # soon as the step advances so leftover ticks in this batch are
+        # never misfiled under the next step with this step's stale pose.
+        # 0.11s, not 0.1s: collect_seconds=0.80 is an exact multiple of
+        # 0.1, so eight 0.1 increments can land a hair under 0.80 in binary
+        # floating point and silently need a ninth tick to clear the
+        # `elapsed >= collect_seconds` check.
+        for _ in range(20):
+            if session.step.key != step_key:
+                break
             sequence += 1
-            now += 0.1
+            now += 0.11
             result = replace(
                 _vision_result(sequence),
                 head_pose=HeadPose(

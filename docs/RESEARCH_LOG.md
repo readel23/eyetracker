@@ -1542,3 +1542,38 @@ live HUD is a secondary diagnostic, not what gaze rays are computed from.
 3. Confidence-formula recalibration remains open (third piece of evidence now:
    this session's confidence=0.03 for what turned out to be a genuinely good
    intrinsics fit, once distance is measured correctly).
+
+---
+
+## Entry: pose-benchmark collection window was never doubled alongside the main calibration session; up/down sign convention had no cross-check
+
+### Context
+
+User could not run a fresh live session (camera unavailable) and asked to keep working from code + already-recorded data. Two threads from the prior entry's cross-session drift analysis needed following up: (1) the proposed fix -- lengthen the pose-benchmark collection window, matching the reasoning already validated for the main calibration session -- and (2) a live report from the user: during the most recent session's up/down leg, physically raising the head was being counted as lowering it and vice versa.
+
+### Fix 1: pose-benchmark collection window
+
+`PoseRobustnessSession.__init__` (`pose_benchmark.py`) still defaulted to `settle_seconds=0.25, collect_seconds=0.40` -- the *old* main-calibration values from before that session's own 0.45->0.90s doubling (`calibration_dialog.py`, "Doubled from 0.45s", Finding 9: RAW gaze noise is temporally correlated over ~250-300ms). The pose-benchmark protocol is literally named `FAST_POSE_PROTOCOL`, optimized for UX speed at the cost of the same under-averaging the main session already had. Doubled both to `settle_seconds=0.50, collect_seconds=0.80`, same justification, same "needs end-to-end validation once a camera is available" caveat.
+
+`tests/test_pose_benchmark.py::test_pose_session_splits_training_and_held_out_frames` broke on this change -- not a real bug, but its synthetic per-frame clock used exactly 0.1s ticks, and `collect_seconds=0.80` is an exact multiple of 0.1, so eight ticks can land a hair under 0.80 in binary floating point (`0.1*8 != 0.8` exactly), silently needing a ninth tick and desynchronizing the expected sample count. Fixed the test to tick at 0.11s (no longer an exact divisor of the production constant) and to break its inner loop as soon as the step index advances, so it no longer depends on the exact tuning of `collect_seconds` at all.
+
+### Finding 2: the "up"/"down" sign convention has no cross-check, and the user's report reproduces it exactly
+
+`PoseRobustnessSession.accepts()` infers whether positive pitch means "up" or "down" (`_pitch_convention`) from whichever direction the *first* "up" instruction's excursion actually went -- there being no way, from that step alone, to distinguish a correctly-signed backend from a user who moved the wrong physical direction during that specific instruction (same construction for yaw from "left", `_yaw_convention`). The "up" step's own `_motion_extent_fraction` gate is circular by construction: the convention is defined *from* whatever the user did, so "up" always looks self-consistent regardless of which way they actually moved. "down" never independently checks anything -- it just applies whatever convention "up" already locked. If the user's actual motion during "up" didn't match the instruction, every subsequent up/down/shift-up/shift-down frame for that whole session is silently mislabeled, and to satisfy the (now-inverted) "down" step's extent gate the user would have to physically move up again -- which is exactly what the user described: "up counted as down and down counted as up."
+
+This also explains an inconsistency already flagged in the prior entry's cross-session analysis: the most recent session's raw drift showed *both* "up" and "down" biased the same (negative) direction relative to center, instead of the expected antisymmetric pattern -- plausibly this exact mislabeling, not a real nonlinear pitch response. That comparison should not be trusted without checking this flag first.
+
+### Fix 2: cross-check "down" against "up" (and "right" against "left")
+
+Added `pitch_convention_conflict` / `yaw_convention_conflict` flags to `PoseRobustnessSession`. "down" (respectively "right") now accumulates its own raw excursion-sign evidence the same way "up"/"left" do, and once it has 3 consistent signs, compares against the sign that locked the opposing leg's convention: the correctly-instructed case must be the *opposite* sign (moving down is the opposite physical direction from up); if it instead matches, both legs measured the same physical direction and the convention cannot be trusted for the whole session.
+
+Deliberately did **not** raise from inside `PoseRobustnessSession.update()`: `calibration_dialog.py` calls it directly from the live per-frame handler (`elif self._mode == "pose": ... self.pose_benchmark.update(result)`) with no surrounding try/except, so an exception there would crash live calibration rather than fail gracefully. Instead wired the flag into `_decide_pose_refinement()`, which already has an established, tested guard clause immediately above it for a different disqualifying condition ("too few reliable frames") -- a conflict now takes the same early-return path, falling back to no head-pose compensation for that session (the same safe fallback the bidirectional pass-disagreement gate already uses), rather than attempting to fit a correction on data known to be unreliable.
+
+### Verification
+
+Added `test_pose_tilt_flags_conflict_when_down_moves_the_same_way_as_up` and `test_pose_turn_flags_conflict_when_right_moves_the_same_way_as_left`, directly reproducing the user's reported scenario on synthetic `accepts()` calls (no camera needed): locks a convention from consistent "up"/"left" evidence, then feeds "down"/"right" evidence of the *same* sign and asserts the conflict flag fires; the existing `test_pose_tilt_learns_mirrored_pitch_convention_from_instructed_up` / `test_pose_turn_learns_mirrored_yaw_convention_from_instructed_left` (legitimate opposite-sign case) continue to pass unmodified, confirming the healthy path is undisturbed. 340 tests pass (2 new).
+
+### Next
+
+1. Both fixes in this entry are still unvalidated end-to-end on a live session -- next camera-available session should confirm the pose-benchmark block completes with fewer bidirectional-gate rejections, and that a deliberately-repeated up/down confusion (if reproducible) now shows as "skipped: direction could not be confirmed" instead of a silently wrong session.
+2. The prior entry's up/down raw-drift asymmetry finding should be re-examined once a session is available with the conflict flag confirmed False, rather than trusted as-is.

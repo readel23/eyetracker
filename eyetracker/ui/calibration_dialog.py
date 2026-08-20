@@ -2421,6 +2421,22 @@ class CalibrationDialog(QDialog):
                 "Head-movement refinement skipped because too few reliable frames were captured."
             )
             return baseline_errors, baseline_drifts
+        if session.yaw_convention_conflict or session.pitch_convention_conflict:
+            # "left"/"up" infer the sign of a positive excursion from
+            # whatever the user did during that specific instruction, since
+            # there is no independent way to confirm they moved the
+            # physically correct direction. "right"/"down" cross-check: if
+            # their own measured excursion is not the opposite sign, the two
+            # legs of that axis measured the same physical direction, and
+            # every canonical yaw/pitch value derived from the locked
+            # convention for this session is unreliable, not just that one
+            # leg's.
+            self.pose_refinement_accepted = False
+            self.pose_refinement_note = self._tr(
+                "Head-movement refinement skipped because the up/down or left/right motion "
+                "direction could not be confirmed."
+            )
+            return baseline_errors, baseline_drifts
         try:
             candidate_samples = [
                 *self.all_samples,

@@ -379,6 +379,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "One or more fixations were inconsistent and will be measured again.": "Одна или несколько фиксаций не согласуются с остальными и будут измерены ещё раз.",
         "One extra static pass will refine the remaining inaccurate regions.": "Ещё один короткий проход по статичным точкам уточнит оставшиеся неточные области.",
         "Head-movement refinement skipped because too few reliable frames were captured.": "Уточнение при движении головы пропущено: получено слишком мало надёжных кадров.",
+        "Head-movement refinement skipped because the up/down or left/right motion direction could not be confirmed.": "Уточнение при движении головы пропущено: не удалось подтвердить направление движения (вверх/вниз или влево/вправо).",
         "Head-movement refinement was rejected; the safer previous model was kept.": "Уточнение при движении головы не прошло проверку; сохранена более безопасная предыдущая модель.",
         "Head-movement refinement reduced held-out pose drift and was applied.": "Уточнение при движении головы уменьшило дрейф на контрольных кадрах и было применено.",
         "Head-movement refinement passed a fresh independent motion check and was applied.": "Уточнение при движении головы прошло новый независимый контрольный проход и было применено.",
