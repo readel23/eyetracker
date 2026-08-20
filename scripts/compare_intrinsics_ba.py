@@ -103,7 +103,14 @@ def _eye_distance_mm(
             return None
         pts = np.asarray(a[key], dtype=np.float64)
     rigid = SolvePnPHeadPoseEstimator.RIGID_POINT_POSITIONS
-    model_points = SolvePnPHeadPoseEstimator.MODEL_POINTS[rigid] * face_scale
+    # RIGID_POINT_POSITIONS is deliberately NOT scaled by face_scale here --
+    # matching head_pose.py's actual live behaviour since "Stop extrapolating
+    # eye-corner face_scale onto the nose/forehead/temple/cheek pose solve"
+    # (docs/RESEARCH_LOG.md). Scaling it, as an earlier version of this
+    # script did, silently reintroduces exactly the -12/-19% bias that fix
+    # removed from production; only the small (~40mm) eye-centre offset,
+    # which is the region face_scale is actually measured from, is scaled.
+    model_points = SolvePnPHeadPoseEstimator.MODEL_POINTS[rigid]
     eye_offset = EYE_CENTER_MODEL_MM * face_scale
     distances = []
     for i in range(len(pts)):

@@ -1984,3 +1984,38 @@ count rejection paths too.
    being adopted, but so a future hypothesis about the real cause can be
    tested the same rigorous way (synthetic recovery first, then physical-
    consistency comparison on real sessions) without rebuilding this harness.
+
+---
+
+## Entry: correction to the previous entry -- the "consistent 6-14% undershoot" was my own script's bug, not a real finding
+
+`scripts/compare_intrinsics_ba.py`'s `_eye_distance_mm` scaled
+`MODEL_POINTS[RIGID_POINT_POSITIONS]` by `face_scale` -- reproducing, in a
+brand-new script, the exact mistake found and reverted in `head_pose.py`
+two entries back ("Stop extrapolating eye-corner face_scale onto the
+nose/forehead/temple/cheek pose solve"). This is the fourth time this
+session a hand-written diagnostic script has mishandled face_scale (twice:
+forgetting to apply it at all; twice: applying it somewhere production code
+deliberately does not). Fixed by leaving `model_points` unscaled, matching
+head_pose.py's actual live behaviour, and re-ran the same five-session
+comparison:
+
+```
+071819:  +1.0%  (previously reported: -9.5%)
+074351:  -0.8%  (previously reported: -14.2%)
+075213:  +8.6%  (previously reported: -5.9%)
+081534:  +5.3%  (previously reported: -7.8%)
+```
+
+There is no consistent one-directional undershoot. The "systematic
+6-14% undershoot, more actionable than the fx swing itself" conclusion in
+the previous entry is retracted. fx instability (21.3%/19.7% spread, old vs
+BA) and the BA rejection decision are unaffected -- both came from
+`estimate_automatic_intrinsics()`/`fit_intrinsics_bundle_adjustment()`
+directly, not from this distance-verification helper.
+
+Given how many times this exact class of mistake has recurred in one-off
+scripts this session, treating it as a standing risk rather than four
+independent slips: any future ad hoc distance verification should reuse a
+single tested helper instead of re-deriving the solvePnP+scaling logic
+inline.
