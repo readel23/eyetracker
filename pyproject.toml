@@ -23,6 +23,9 @@ dependencies = [
   # QtCore/QtGui/QtWidgets live in Essentials; the 160+ MiB Addons wheel is
   # unnecessary for this diagnostic application.
   "PySide6-Essentials>=6.8,<7",
+  # scipy.optimize.least_squares backs the experimental bundle-adjustment
+  # intrinsics solver (calibration/intrinsics_bundle_adjustment.py).
+  "scipy>=1.13,<2",
   "safetensors>=0.5,<1",
   "timm>=1.0.15,<2",
   "torch>=2.7,<3",

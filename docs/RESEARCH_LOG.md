@@ -1815,3 +1815,172 @@ non-square test monitor. 345 tests pass (4 new).
    than waiting for further sessions.
 3. Unaddressed from two entries back: near/far translation drift (+29/+36 px
    in that session), still open.
+
+
+---
+
+## Entry: bundle adjustment implemented, tested, and rejected -- does not beat the existing solver
+
+### Correction: a bug in my own analysis scripts, not production code
+
+Before reporting BA results, re-checked the distance figures reported in the
+previous two entries. All three ad hoc distance-verification scripts written
+in this session (the ones behind "eye-distance +0.3%/+1.7%/+9.5%/+6.2%")
+built `model_points = MODEL[RIGID]` and used `EYE_CENTER_MODEL_MM` directly,
+both **unscaled** -- forgetting to multiply by `face_scale`, despite printing
+it right above. This is a bug in throwaway diagnostic scripts, not in
+`head_pose.py`/`ethxgaze.py` (both scale correctly, verified by dedicated
+unit tests earlier this session) or in the live app the user has been
+testing. But it means several of the "single-session distance accuracy"
+numbers quoted to the user in the last two entries were wrong. Recomputed
+correctly (model_points and eye offset both scaled by face_scale) for all
+four sessions with a known tape measurement:
+
+```
+                         old solver (estimate_automatic_intrinsics, correct)
+071819 (true 690mm):     625mm  (-9.5%)
+074351 (true 680mm):     584mm  (-14.2%)
+075213 (true 710mm):     668mm  (-5.9%)
+081534 (true 700mm):     646mm  (-7.8%)
+```
+
+The corrected picture is different from what was reported: not a wild swing
+from near-perfect to 9.5% off, but a **consistent undershoot** of 6-14% across
+every session. fx instability is still real and independently confirmed (fx
+1476-1790 across these five sessions via the *real* `estimate_automatic_
+intrinsics()`, 21.3% spread), just not the specific "one session near-zero
+error, the next nearly 10% off" story told before. Correcting the record
+here rather than leaving the earlier, wrong numbers standing.
+
+### Implementation
+
+Added `eyetracker/calibration/intrinsics_bundle_adjustment.py`: joint
+`scipy.optimize.least_squares` fit of fx, fy, face_scale, and every frame's
+own 6-DOF pose, with iris diameter entering as a soft prior (residual
+weighted by its ~3.5% population uncertainty, not a hard constraint) instead
+of `automatic_intrinsics.py`'s current pre-processing step (measure
+face_scale once from an eye-corner/iris ratio, apply it as a fixed object-
+point scale, then fit fx/fy separately). Warm-started from the existing
+solver's own `cv2.calibrateCameraExtended` output. Fully separate module,
+not wired into `automatic_intrinsics.py` or the live pipeline -- per the
+user's explicit requirement, an experimental path only, comparable via a new
+`scripts/compare_intrinsics_ba.py`.
+
+Two real bugs found and fixed before trusting any real-data output, both
+caught by requiring synthetic ground-truth recovery before real-data use
+(the project's standing discipline):
+
+1. **Iris diameter must not scale with face_scale.** First draft scaled the
+   predicted iris endpoints' position *and* diameter by face_scale. The
+   diameter is the fixed anatomical yardstick face_scale is measured
+   *against* -- scaling it too makes the ruler grow with the thing being
+   measured, cancels out of the residual, and silently defeats the entire
+   constraint. Caught immediately: the recovery test failed loudly (1.26
+   instead of the true 1.10). Fixed to scale only the eye-corner-pair
+   *position*, never the diameter -- matching the already-validated pattern
+   in `tests/test_automatic_intrinsics.py::_weak_depth_observations`.
+
+2. **Unconstrained optimizer found a real runaway solution.** A second
+   synthetic recovery test (different true fx/fy/face_scale, different
+   random seed) diverged to fx=3.4e10 from a good warm start. Added
+   physical bounds (fx/fy within automatic_intrinsics.py's own existing
+   "implausible focal length" range, face_scale within its existing
+   `_PLAUSIBLE_SCALE_RANGE`-equivalent, per-frame depth within a sane
+   metres-scale range) matching checks the old solver already applies
+   post-hoc -- this solver applies them throughout the search instead.
+
+### Tried and reverted: applying head_pose.py's non-uniform-scale fix here too
+
+Two entries back, `head_pose.py` was fixed to stop applying the eye-corner-
+measured face_scale to the rigid nose/forehead/temple/cheek subset, because
+a real session showed that extrapolation take live-tracking distance from
++0.1% to -12/-19% off. On the theory that the joint intrinsics fit would have
+the same problem, tried the equivalent fix here: scale only the eye-corner
+rows, leave `RIGID_POINT_POSITIONS` canonical in the reprojection term.
+
+This made real-session results measurably **worse**, not better: distance
+error widened from -5.9/-14.2% (uniform scaling) to -33/-39% across the same
+five sessions -- while the rigid-subset reprojection RMS simultaneously
+*improved* (2.1-3.1px vs 2.6-3.3px). Better fit to the pixels, worse physical
+answer, on the same real data -- exactly the failure mode the user's own
+evaluation criteria (judge by physical consistency, not reprojection RMS,
+because a joint fit with more free parameters can shrink RMS without being
+more correct) exists to catch, and exactly why "reprojection RMS improved"
+was rejected as a success criterion at the start of this whole thread.
+
+The two contexts are not equivalent on reflection: in `head_pose.py`, fx/fy
+are already fixed by a separate, prior fit, so a wrong non-uniform-scale
+assumption can only bias the pose being solved for. Here, fx/fy/face_scale/
+every frame's pose are all free simultaneously, and a wrong assumption about
+*where* scale applies gives the optimizer an extra way to trade views
+against each other that a uniform scale does not -- a genuinely different
+failure mode, not a smaller version of the same one. Reverted to uniform
+scaling (matches the already-established "iris scale is reported without
+materially moving the multi-view focal fit" finding, which was specifically
+about uniform scaling). Both the module's code comment and the synthetic
+test's ground-truth generator were reverted together so the test keeps
+exercising what the shipped code actually assumes.
+
+### Comparison result: BA does not beat the existing solver
+
+Five sessions with genuine near/far coverage (>=60mm recorded depth spread),
+`scripts/compare_intrinsics_ba.py`, both solvers run for real (old =
+`estimate_automatic_intrinsics()` itself, not a simplified stand-in):
+
+```
+                    old fx/fy         old dist err   BA fx/fy          BA dist err
+071819   1532.9/1459.8   -9.5%     1503.5/1428.1    -12.1%
+074351   1475.5/1405.9  -14.2%     1420.6/1348.4    -16.3%
+074804   1790.2/1708.8      -      1701.0/1616.0        -
+075213   1640.3/1575.9   -5.9%     1575.1/1507.9     -8.5%
+081534   1562.4/1495.4   -7.8%     1511.1/1440.0    -10.7%
+
+old fx range: 1476-1790 (21.3% spread)   old face_scale: 0.856-0.890
+BA  fx range: 1421-1701 (19.7% spread)   BA  face_scale: 0.870-0.883
+```
+
+BA's fx spread is marginally tighter (19.7% vs 21.3%) but not meaningfully
+so, and it undershoots distance *more* than the old solver on every single
+session (by 2-3 percentage points each time) -- consistently worse, not
+mixed. The original motivating hypothesis for building this -- that a joint
+iris-anchored fit would resolve whatever degeneracy causes fx to swing
+21% between same-day sessions with adequate depth coverage -- is not
+supported by this evidence. Per the user's explicit instruction ("если BA
+ухудшает независимые метрики... не интегрируй"): **not integrating BA**.
+`automatic_intrinsics.py`'s existing solver remains the production path,
+unchanged.
+
+### What this does and does not mean
+
+fx instability itself is still real and unexplained -- this entry only rules
+out one candidate cause (a fixable scale/focal-length degeneracy that a
+joint iris-constrained fit would resolve). It does not identify what the
+actual cause is. Candidates not yet investigated: real MediaPipe landmark
+noise/bias properties differing from the clean Gaussian noise synthetic
+tests use; genuine non-isotropic anatomical shape variation beyond what any
+single face_scale scalar (uniform or two-region) can capture; per-session
+lighting/exposure effects on landmark precision. The systematic 6-14%
+distance undershoot across *every* session (not just the noisy ones) is
+itself a separate, arguably more actionable finding than the instability --
+worth its own investigation before spending more effort on the swing itself.
+
+### Verification
+
+349 tests pass (5 new): four synthetic ground-truth-recovery tests for the
+bundle-adjustment solver (including the two that caught the iris-scaling and
+runaway-optimizer bugs above), covering iris-evidence and minimum-sample-
+count rejection paths too.
+
+### Next
+
+1. The consistent 6-14% distance undershoot (present in both solvers,
+   independent of the fx-instability question) deserves its own
+   investigation -- it is a bigger, more consistent effect than the
+   instability itself and has not been root-caused.
+2. fx instability's actual cause remains open; the joint-fit hypothesis is
+   now ruled out, not confirmed.
+3. `scripts/compare_intrinsics_ba.py` and `intrinsics_bundle_adjustment.py`
+   are kept as a validated, reusable comparison tool -- not because BA is
+   being adopted, but so a future hypothesis about the real cause can be
+   tested the same rigorous way (synthetic recovery first, then physical-
+   consistency comparison on real sessions) without rebuilding this harness.
