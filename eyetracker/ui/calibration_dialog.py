@@ -281,14 +281,16 @@ class CalibrationDialog(QDialog):
         assert self.intrinsics_session is not None
         yaw, pitch = self.intrinsics_session.coverage_deg
         coverage_x, coverage_y = self.intrinsics_session.image_coverage
+        depth = self.intrinsics_session.depth_coverage_mm
         return (
             self._tr(
-                "Keep looking at the center dot and slowly trace one small circle with your head."
+                "Keep looking at the center dot, slowly trace one small circle with your "
+                "head, and lean a little closer then farther from the screen."
             )
             + f" Views {len(self.intrinsics_session.observations)}/"
             f"{self.intrinsics_session.min_samples}, yaw {yaw:.0f}/18 deg, "
             f"pitch {pitch:.0f}/12 deg, image X {coverage_x:.0%}/5%, "
-            f"Y {coverage_y:.0%}/4%."
+            f"Y {coverage_y:.0%}/4%, depth {depth:.0f}/60 mm."
         )
 
     @property
@@ -341,13 +343,15 @@ class CalibrationDialog(QDialog):
         # This is deliberately optional: it needs no board or manual numbers,
         # and a rejected estimate leaves the existing approximation untouched.
         if not self.metric_intrinsics_available:
-            self.intrinsics_session = AutomaticIntrinsicsSession(timeout_seconds=28.0)
+            self.intrinsics_session = AutomaticIntrinsicsSession(timeout_seconds=35.0)
             self._mode = "intrinsics"
             self._show_instruction(
                 self._tr("Automatic optical self-calibration"),
                 self._tr(
-                    "Keep looking at the center dot and slowly trace one small circle with your head. "
-                    "This estimates the camera matrix from face motion; no calibration board is needed."
+                    "Keep looking at the center dot, slowly trace one small circle with your "
+                    "head, and lean a little closer then farther from the screen. This "
+                    "estimates the camera matrix from face motion; no calibration board is "
+                    "needed."
                 ),
             )
         else:

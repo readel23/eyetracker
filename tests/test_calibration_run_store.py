@@ -124,7 +124,7 @@ def test_numeric_calibration_run_round_trip_contains_no_images(tmp_path) -> None
     with np.load(path, allow_pickle=False) as payload:
         metadata = json.loads(str(payload["metadata_json"]))
         assert metadata["privacy"].startswith("numeric calibration features")
-        assert metadata["version"] == CALIBRATION_RUN_VERSION == 16
+        assert metadata["version"] == CALIBRATION_RUN_VERSION == 17
         assert metadata["head_pose_evidence_schema"]["estimator"] == "solvePnP-rigid-face-v1"
         assert metadata["head_pose_evidence_schema"]["solve_point_positions"] == [
             0,

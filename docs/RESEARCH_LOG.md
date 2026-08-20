@@ -1577,3 +1577,32 @@ Added `test_pose_tilt_flags_conflict_when_down_moves_the_same_way_as_up` and `te
 
 1. Both fixes in this entry are still unvalidated end-to-end on a live session -- next camera-available session should confirm the pose-benchmark block completes with fewer bidirectional-gate rejections, and that a deliberately-repeated up/down confusion (if reproducible) now shows as "skipped: direction could not be confirmed" instead of a silently wrong session.
 2. The prior entry's up/down raw-drift asymmetry finding should be re-examined once a session is available with the conflict flag confirmed False, rather than trusted as-is.
+
+---
+
+## Entry: prerequisite for bundle adjustment -- capture protocol never collected real near/far depth
+
+### Context
+
+User reported two new live findings on a fresh session: the "3D scene" and the calibration-quality dialog's distance numbers matched expectations (the ~38mm gap between the live HUD's nose-tip depth and the calibration dialog's eye-center distance matches the known ~40mm anatomical offset between those two reference points -- not a bug), but both were still off from a tape measurement (~690mm true vs 636mm eye-center / 598mm nose-tip), and RAW gaze showed a large, systematic undershoot on X and ~100mm offset on Y (expected, uncorrected appearance-model bias -- the same thing personal calibration exists to fix, already partially working: RAW 55px -> calibrated 27px median in that session).
+
+The session's automatically-fit focal length was 1412.7px, a third independent data point (after 1618 two days prior and an iris+tape-anchored ~1605 estimate from earlier in the week) confirming the multi-view intrinsics fit swings by double-digit percentages session to session on the same camera. User approved starting a bundle-adjustment rework of `automatic_intrinsics.py`'s core fit -- joint least-squares over focal length, per-frame pose, and face_scale, with iris diameter as a soft physical prior -- as an experimental path alongside the existing solver, evaluated on physical consistency (tape distance, cross-session face_scale stability, gaze accuracy/pose drift) rather than raw RMS, with an explicit requirement to use genuine near/far depth variation, not rotation alone.
+
+### Finding: no recorded session has that depth variation to evaluate against
+
+Checked implied per-frame depth (via a quick solvePnP re-solve) across all 16 recorded sessions with intrinsics observations: Z range is 2.6-6.9% of median distance (16-42mm on a 550-700mm baseline). This is a textbook "thin volume" configuration -- a known degenerate case for jointly separating focal length, distance and object scale in camera calibration, independent of which solver is used. `AutomaticIntrinsicsSession` (the live capture class) only ever tracked and gated on yaw/pitch rotation and image-space (X/Y) face-center coverage; depth was never requested, measured, or required. Implementing bundle adjustment against this data could not have demonstrated anything -- both solvers would be working from an equally weak baseline.
+
+User chose to fix the capture protocol first, record fresh sessions with real depth coverage, and only then implement and validate bundle adjustment.
+
+### Fix: require genuine near/far coverage before automatic intrinsics can complete
+
+Added `depth_mm` to `IntrinsicsObservation` (schema v17, NaN-filled fallback for older bundles, same pattern as `iris_diameter_px` in v16) -- the live head-pose estimator's rough, uncalibrated Z at capture time (intrinsics aren't known yet at this stage, so this is relative-only, not metrically trustworthy on its own). Added `AutomaticIntrinsicsSession.depth_coverage_mm` (spread of that value across the session, mirroring the existing `coverage_deg`/`image_coverage` properties) and folded a 60mm requirement into both `progress` and the `complete` gate, alongside the existing yaw/pitch/image-coverage requirements. `calibration_dialog.py`'s on-screen instruction now asks the user to "trace one small circle... and lean a little closer then farther from the screen" instead of rotation alone, and the capture timeout was raised 28s -> 35s to give that extra motion room. Removed `AutomaticIntrinsicsSession.feedback()`, a duplicate of `calibration_dialog.py`'s own `_intrinsics_message()` that had silently drifted out of sync and was called from nowhere in the codebase.
+
+### Verification
+
+`AutomaticIntrinsicsSession` had no test coverage at all before this (`estimate_automatic_intrinsics` itself is well-tested, but the live capture/gating class that feeds it was not). Added `test_automatic_intrinsics_session_does_not_complete_on_rotation_only_capture` (the exact "trace a circle" regime every real session has used so far -- asserts full yaw/pitch/image coverage but `depth_coverage_mm < 60` and `not complete`) and `test_automatic_intrinsics_session_completes_with_near_far_coverage` (same rotation grid, genuine +/-35mm depth added -- asserts `complete`). 342 tests pass (2 new).
+
+### Next
+
+1. Record 1-2 fresh calibrations with the updated instruction so real near/far-covered intrinsics observations exist.
+2. Only then implement the bundle-adjustment solver itself (joint fx/fy + per-frame pose + face_scale, iris diameter as an uncertainty-weighted prior, existing solver kept intact as a fallback/comparison baseline) and compare against the existing solver on physical consistency, per the user's evaluation criteria -- not yet done.

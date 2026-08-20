@@ -997,6 +997,13 @@ def _automatic_intrinsics_replay(
             return {"available": False, "reason": "automatic-intrinsics arrays are inconsistent"}
     else:
         iris = np.full(count, np.nan, dtype=np.float64)
+    # Same fallback for schema v17's depth_mm (near/far coverage requirement).
+    if "intrinsics_depth_mm" in archive.files:
+        depths = np.asarray(archive["intrinsics_depth_mm"], dtype=np.float64)
+        if depths.shape != (count,):
+            return {"available": False, "reason": "automatic-intrinsics arrays are inconsistent"}
+    else:
+        depths = np.full(count, np.nan, dtype=np.float64)
     observations = [
         IntrinsicsObservation(
             points[index],
@@ -1006,6 +1013,7 @@ def _automatic_intrinsics_replay(
             centers[index],
             rotations[index] if rotation_present[index] else None,
             float(iris[index]),
+            float(depths[index]),
         )
         for index in range(count)
     ]
@@ -1571,6 +1579,7 @@ def evaluate_recorded_run(path: Path, *, refit_current: bool = True) -> dict[str
                 "intrinsics_facial_rotation_matrices",
                 "intrinsics_facial_rotation_present",
                 "intrinsics_iris_diameter_px",
+                "intrinsics_depth_mm",
             ):
                 if key in archive.files:
                     fingerprint_arrays[key] = np.asarray(archive[key])

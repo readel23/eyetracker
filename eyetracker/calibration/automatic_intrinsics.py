@@ -146,6 +146,16 @@ class IntrinsicsObservation:
     # serialized numeric run store) for observations captured before this
     # field existed, or where the iris was not detected in that frame.
     iris_diameter_px: float = math.nan
+    # Rough, uncalibrated head-pose depth (mm) at capture time, from the
+    # live estimator's fallback camera matrix -- intrinsics are not known
+    # yet at this stage. Not metrically trustworthy on its own, but its
+    # *relative* spread across observations is what AutomaticIntrinsicsSession
+    # uses to require genuine near/far coverage rather than rotation alone
+    # (see depth_coverage_mm): a "thin volume" of near-identical distances is
+    # a known degenerate configuration for jointly separating focal length,
+    # distance and object scale. NaN for observations captured before this
+    # field existed, or where head-pose depth was unavailable.
+    depth_mm: float = math.nan
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +226,28 @@ class AutomaticIntrinsicsSession:
         return float(span[0]), float(span[1])
 
     @property
+    def depth_coverage_mm(self) -> float:
+        """Spread of the rough, uncalibrated capture-time depth (mm).
+
+        Rotation alone lets focal length be recovered from perspective
+        distortion of a known-shape object, but jointly separating focal
+        length, distance and object *scale* (the bundle-adjustment path
+        this coverage requirement exists for) additionally needs genuine
+        near/far motion -- a "thin volume" of near-identical distances is a
+        known degenerate configuration in camera calibration. Empirically,
+        every session recorded before this requirement existed had only
+        2.6-6.9% of its median distance in incidental depth spread from
+        head bob alone (docs/RESEARCH_LOG.md), nowhere near enough.
+        """
+        depths = np.asarray(
+            [item.depth_mm for item in self.observations if math.isfinite(item.depth_mm)],
+            dtype=np.float64,
+        )
+        if len(depths) < 2:
+            return 0.0
+        return float(np.ptp(depths))
+
+    @property
     def progress(self) -> float:
         yaw, pitch = self.coverage_deg
         coverage_x, coverage_y = self.image_coverage
@@ -226,6 +258,7 @@ class AutomaticIntrinsicsSession:
             pitch / 12.0,
             coverage_x / 0.05,
             coverage_y / 0.04,
+            self.depth_coverage_mm / 60.0,
         )
 
     def restart_settle(self, now: float | None = None) -> None:
@@ -246,7 +279,8 @@ class AutomaticIntrinsicsSession:
                 "automatic lens calibration lacked independent head views "
                 f"(samples {len(self.observations)}/{self.min_samples}, "
                 f"yaw {yaw:.1f}/18 deg, pitch {pitch:.1f}/12 deg, "
-                f"image X {coverage_x:.1%}/5%, Y {coverage_y:.1%}/4%)"
+                f"image X {coverage_x:.1%}/5%, Y {coverage_y:.1%}/4%, "
+                f"depth {self.depth_coverage_mm:.0f}/60 mm)"
             )
             return
         if (
@@ -267,6 +301,11 @@ class AutomaticIntrinsicsSession:
             return
         center = np.mean(points, axis=0) / np.asarray([width, height], dtype=np.float64)
         iris_px = iris_diameter_px(result.face.landmarks_pixels)
+        depth_mm = (
+            float(result.head_pose.tz)
+            if math.isfinite(result.head_pose.tz) and result.head_pose.tz > 0.0
+            else math.nan
+        )
         observation = IntrinsicsObservation(
             points.copy(),
             (int(width), int(height)),
@@ -275,6 +314,7 @@ class AutomaticIntrinsicsSession:
             center,
             rotation_from_facial_transformation(result.face.transformation_matrix),
             iris_px if iris_px is not None else math.nan,
+            depth_mm,
         )
         if self.observations:
             previous = self.observations[-1]
@@ -297,16 +337,7 @@ class AutomaticIntrinsicsSession:
             and pitch >= 12.0
             and self.image_coverage[0] >= 0.05
             and self.image_coverage[1] >= 0.04
-        )
-
-    def feedback(self) -> str:
-        yaw, pitch = self.coverage_deg
-        coverage_x, coverage_y = self.image_coverage
-        return (
-            "Keep looking at the center and slowly trace a small circle with your head: "
-            f"views {len(self.observations)}/{self.min_samples}, "
-            f"yaw {yaw:.0f}/18 deg, pitch {pitch:.0f}/12 deg, "
-            f"image X {coverage_x:.0%}/5%, Y {coverage_y:.0%}/4%."
+            and self.depth_coverage_mm >= 60.0
         )
 
 

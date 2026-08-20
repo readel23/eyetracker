@@ -27,7 +27,7 @@ from eyetracker.gaze.ray_corrector import RayCorrector
 from eyetracker.screen.geometry import MonitorGeometry
 from eyetracker.vision.head_pose import HeadPoseEvidence, SolvePnPHeadPoseEstimator
 
-CALIBRATION_RUN_VERSION = 16
+CALIBRATION_RUN_VERSION = 17
 
 
 def _default_run_directory() -> Path:
@@ -93,6 +93,7 @@ def _intrinsics_observation_payload(
     rotations = np.full((count, 3, 3), np.nan, dtype=np.float64)
     rotation_present = np.zeros(count, dtype=np.bool_)
     iris_diameters = np.full(count, np.nan, dtype=np.float64)
+    depths_mm = np.full(count, np.nan, dtype=np.float64)
     for index, item in enumerate(items):
         item_points = np.asarray(item.landmark_points_px, dtype=np.float64)
         item_center = np.asarray(item.face_center_normalized, dtype=np.float64)
@@ -109,6 +110,7 @@ def _intrinsics_observation_payload(
             rotations[index] = rotation
             rotation_present[index] = True
         iris_diameters[index] = item.iris_diameter_px
+        depths_mm[index] = item.depth_mm
     return {
         "intrinsics_landmark_points_px": points,
         "intrinsics_frame_sizes_px": sizes,
@@ -120,6 +122,10 @@ def _intrinsics_observation_payload(
         # iris was not detected -- personal_face_scale() already treats NaN as
         # "no measurement" and falls back to the unscaled canonical model.
         "intrinsics_iris_diameter_px": iris_diameters,
+        # NaN for runs recorded before AutomaticIntrinsicsSession required
+        # near/far depth coverage, or frames where head-pose depth was
+        # unavailable -- see IntrinsicsObservation.depth_mm.
+        "intrinsics_depth_mm": depths_mm,
     }
 
 

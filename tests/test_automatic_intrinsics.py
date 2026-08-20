@@ -5,12 +5,15 @@ import numpy as np
 import pytest
 
 from eyetracker.calibration.automatic_intrinsics import (
+    AutomaticIntrinsicsSession,
     IntrinsicsObservation,
     estimate_automatic_intrinsics,
     personal_face_scale,
 )
+from eyetracker.gaze.models import GazePrediction, GazeRay
 from eyetracker.vision.face_model import IRIS_DIAMETER_MM
 from eyetracker.vision.head_pose import SolvePnPHeadPoseEstimator
+from eyetracker.vision.models import FaceObservation, HeadPose, PipelineMetrics, VisionResult
 
 
 def _synthetic_observations(noise_px: float = 0.25) -> list[IntrinsicsObservation]:
@@ -294,3 +297,117 @@ def test_multiview_face_intrinsics_rejects_independent_rotation_disagreement() -
 
     with pytest.raises(ValueError, match="independent facial rotation"):
         estimate_automatic_intrinsics(observations, camera_index=0)
+
+
+def _intrinsics_capture_result(
+    sequence: int,
+    yaw: float,
+    pitch: float,
+    distance: float,
+    timestamp: float,
+    *,
+    tx: float = 0.0,
+    ty: float = 0.0,
+) -> VisionResult:
+    """A live VisionResult with real projected landmarks at LANDMARK_INDICES,
+    for driving AutomaticIntrinsicsSession.update() the way the live pipeline
+    does -- unlike _synthetic_observations, which builds IntrinsicsObservation
+    directly and never exercises the capture session's own coverage gating.
+    tx/ty give the same incidental image-space wandering _synthetic_observations
+    uses, needed to satisfy the session's own image_coverage requirement.
+    """
+    matrix = np.asarray([[930.0, 0.0, 638.0], [0.0, 918.0, 361.0], [0.0, 0.0, 1.0]])
+    rotation = np.radians(np.asarray([pitch, yaw, 0.0]))
+    translation = np.asarray([tx, ty, distance])
+    projected, _ = cv2.projectPoints(
+        SolvePnPHeadPoseEstimator.MODEL_POINTS, rotation, translation, matrix, np.zeros(5)
+    )
+    pixels = np.zeros((478, 3), dtype=np.float64)
+    pixels[SolvePnPHeadPoseEstimator.LANDMARK_INDICES, :2] = projected.reshape(-1, 2)
+    face = FaceObservation(pixels.copy(), pixels, 1.0)
+    head_pose = HeadPose(yaw=yaw, pitch=pitch, tz=distance, confidence=1.0)
+    vector = np.asarray([0.0, 0.0, -1.0], dtype=np.float64)
+    ray = GazeRay(np.asarray([0.0, 0.0, distance]), vector)
+    return VisionResult(
+        sequence=sequence,
+        timestamp_unix=timestamp,
+        source_bgr=np.zeros((720, 1280, 3), dtype=np.uint8),
+        annotated_bgr=np.zeros((720, 1280, 3), dtype=np.uint8),
+        face=face,
+        head_pose=head_pose,
+        left_eye=None,
+        right_eye=None,
+        gaze=GazePrediction(0.0, 0.0, vector, 1.0, ray, 1.0, "fake"),
+        screen_point=None,
+        calibration_features=None,
+        blink=False,
+        blink_state="open",
+        confidence=1.0,
+        gaze_valid=False,
+        metrics=PipelineMetrics(1.0, 2.0, 3.0, 30.0),
+    )
+
+
+def test_automatic_intrinsics_session_does_not_complete_on_rotation_only_capture() -> None:
+    """FAST-circle rotation with the near-constant distance the real "trace a
+    small circle" instruction actually produces (see _weak_depth_observations'
+    docstring) is a known-degenerate configuration for jointly separating
+    focal length, distance and object scale. The capture session must not
+    call itself complete on rotation alone -- it needs genuine near/far
+    coverage too (depth_coverage_mm), which is what the "lean closer then
+    farther" instruction addition exists to collect.
+    """
+    session = AutomaticIntrinsicsSession(settle_seconds=0.0, min_samples=20)
+    sequence = 0
+    now = session._started
+    for row, pitch in enumerate(np.linspace(-9.0, 9.0, 5)):
+        for column, yaw in enumerate(np.linspace(-13.0, 13.0, 7)):
+            sequence += 1
+            now += 0.1
+            distance = 590.0 + 3.0 * np.sin(row + column)  # +/-3mm: incidental jitter only
+            session.update(
+                _intrinsics_capture_result(
+                    sequence,
+                    float(yaw),
+                    float(pitch),
+                    distance,
+                    now,
+                    tx=55.0 * np.sin(column),
+                    ty=38.0 * np.cos(row),
+                ),
+                now=now,
+            )
+
+    assert len(session.observations) >= 20
+    assert session.coverage_deg[0] >= 18.0
+    assert session.coverage_deg[1] >= 12.0
+    assert session.depth_coverage_mm < 60.0
+    assert not session.complete
+
+
+def test_automatic_intrinsics_session_completes_with_near_far_coverage() -> None:
+    session = AutomaticIntrinsicsSession(settle_seconds=0.0, min_samples=20)
+    sequence = 0
+    now = session._started
+    for row, pitch in enumerate(np.linspace(-9.0, 9.0, 5)):
+        for column, yaw in enumerate(np.linspace(-13.0, 13.0, 7)):
+            sequence += 1
+            now += 0.1
+            # Genuine lean-closer/lean-farther motion, comparable in spirit
+            # to the +/-25mm used in _synthetic_observations.
+            distance = 590.0 + 35.0 * np.sin(row + column)
+            session.update(
+                _intrinsics_capture_result(
+                    sequence,
+                    float(yaw),
+                    float(pitch),
+                    distance,
+                    now,
+                    tx=55.0 * np.sin(column),
+                    ty=38.0 * np.cos(row),
+                ),
+                now=now,
+            )
+
+    assert session.depth_coverage_mm >= 60.0
+    assert session.complete
