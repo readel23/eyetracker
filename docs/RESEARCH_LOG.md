@@ -2019,3 +2019,65 @@ scripts this session, treating it as a standing risk rather than four
 independent slips: any future ad hoc distance verification should reuse a
 single tested helper instead of re-deriving the solvePnP+scaling logic
 inline.
+
+
+---
+
+## Entry: intrinsics rotate/lean split needed a real second card, not a live text swap; added a running-version indicator
+
+### The previous "split" wasn't the split the user meant
+
+The earlier fix (this session, "Split intrinsics rotate/lean instruction into
+two phases") changed the *live per-frame status text* shown under the moving
+progress numbers during one continuous capture. The user's actual ask was
+two separate instruction cards, each requiring an explicit Space press
+before its motion begins -- the same pattern already used for
+`geometry-motion`'s per-step cards ("Return your head to a comfortable
+neutral position, read the next movement, then press Space") and the
+physical-foundation steps ("Step 1 of 2" / "Step 2 of 2"). A text label
+changing under continuous, uninterrupted motion is not a strong enough
+signal that a *different, deliberate* motion is now required; the user
+completed capture by rotating alone and never consciously leaned, exactly
+the outcome the phase split was meant to prevent.
+
+### Fix
+
+`calibration_dialog.py`'s intrinsics per-frame handler now detects the
+`AutomaticIntrinsicsSession.phase` transition ("rotate" -> "depth") the same
+way `geometry-motion` detects `step_key` changing, and calls
+`_show_instruction(...)` again -- pausing capture and requiring Space before
+the depth-motion phase begins, reusing the existing
+`_instruction_waiting_for_space` mechanism (and its `_restart_active_settle`
+call on resume, so the depth phase gets its own settle window rather than
+inheriting whatever pose the rotate phase ended on). The intro card no
+longer describes both motions upfront (which was itself part of why one
+continuous motion satisfying both silently felt correct) -- it now announces
+only the first motion and that a second card is coming.
+
+### Also added: a running-version indicator
+
+User asked for the currently-running source version to be visible in the
+app, directly addressing this session's recurring problem: a long-lived
+desktop process does not hot-reload, and three separate live test rounds
+were run against a stale build without either of us noticing until a UI
+string that no longer existed in source gave it away. Added
+`_running_source_version()` (`main_window.py`): short git commit hash of the
+running source tree via `git rev-parse --short HEAD`, with a `+` suffix if
+`git status --porcelain` shows uncommitted changes, displayed top-right of
+the main window next to the status indicator. Falls back to "dev (version
+unknown)" if git is unavailable rather than failing to start.
+
+### Verification
+
+349 tests pass, including the existing `test_main_window.py` suite
+(unaffected by the new label) and `test_calibration_dialog.py` (unaffected
+by the card-vs-text-swap change, since no test covered the intrinsics
+instruction flow specifically).
+
+### Next
+
+User should restart (now visibly confirmable via the corner version label)
+and calibrate again: check that a genuine second card appears mid-capture,
+and revisit the still-unconfirmed items from the previous two entries
+(screen-space head correction after ray stabilization, yaw-dominated pose
+drift, near/far translation drift).

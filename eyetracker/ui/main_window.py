@@ -192,6 +192,41 @@ def _calibration_model_label(model) -> str:
     return model_type
 
 
+def _running_source_version() -> str:
+    """Short git commit hash of the running source tree, with a "+" suffix
+    if there are uncommitted changes -- displayed in the corner of the main
+    window so the user can visually confirm which build is actually running
+    instead of guessing from process-start timing, after several sessions
+    this week where a stale, already-running process silently kept using
+    pre-fix code after a restart the user believed was clean.
+    """
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[2]
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=True,
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "dev (version unknown)"
+    if not commit:
+        return "dev (version unknown)"
+    return f"{commit}+" if status.strip() else commit
+
+
 class MetricCard(QFrame):
     def __init__(self, label: str, value: str = "—") -> None:
         super().__init__()
@@ -578,6 +613,13 @@ class MainWindow(QMainWindow):
         self.status_label = QLabel(self._tr("●  READY"))
         self.status_label.setStyleSheet("color: #93c5fd; font-weight: 700;")
         heading_row.addWidget(self.status_label)
+        self.version_label = QLabel(_running_source_version())
+        self.version_label.setObjectName("muted")
+        self.version_label.setStyleSheet("color: #64748b; font-family: monospace;")
+        self.version_label.setToolTip(
+            self._tr("Git commit of the currently running source tree")
+        )
+        heading_row.addWidget(self.version_label)
         root_layout.addLayout(heading_row)
 
         controls = QFrame()

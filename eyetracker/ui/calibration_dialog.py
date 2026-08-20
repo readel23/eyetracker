@@ -359,10 +359,10 @@ class CalibrationDialog(QDialog):
             self._show_instruction(
                 self._tr("Automatic optical self-calibration"),
                 self._tr(
-                    "First slowly trace one small circle with your head, then lean a "
-                    "little closer to the screen and a little farther away -- keep "
-                    "looking at the center dot throughout. This estimates the camera "
-                    "matrix from face motion; no calibration board is needed."
+                    "Keep looking at the center dot and slowly trace one small circle "
+                    "with your head. This estimates the camera matrix from face "
+                    "motion; no calibration board is needed. A second card will ask "
+                    "for a different motion partway through."
                 ),
             )
         else:
@@ -478,10 +478,28 @@ class CalibrationDialog(QDialog):
             self._last_sequence = result.sequence
         if self._mode == "intrinsics":
             assert self.intrinsics_session is not None
+            previous_phase = self.intrinsics_session.phase
             self.intrinsics_session.update(result)
             self._message = self._intrinsics_message()
             if self.intrinsics_session.complete or self.intrinsics_session.timed_out:
                 self._finish_automatic_intrinsics()
+            elif self.intrinsics_session.phase != previous_phase:
+                # A live text swap under a continuously-running capture was not
+                # a clear enough signal that a distinct new motion was being
+                # asked for -- the user reported completing the whole capture
+                # by rotating alone, never consciously leaning, because the
+                # instruction just kept counting up under their existing
+                # motion. A dedicated card that pauses capture and requires
+                # Space, matching how geometry-motion and the physical
+                # foundation steps already announce each new required motion,
+                # makes the two motions unmistakably separate actions.
+                self._show_instruction(
+                    self._tr("Automatic optical self-calibration"),
+                    self._tr(
+                        "Now keep looking at the center dot and lean a little closer to the "
+                        "screen, then a little farther away."
+                    ),
+                )
         elif self._mode == "foundation-screen":
             self.foundation_screen.update(result)
             if (
