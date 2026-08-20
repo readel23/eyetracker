@@ -56,8 +56,21 @@ class BenchmarkDialog(QDialog):
         self.monitor = monitor
         self.session = ValidationSession(
             benchmark_targets(monitor, variant=target_variant),
-            settle_seconds=0.55,
-            collect_seconds=0.75,
+            # Doubled from 0.55/0.75s for the same reason the main
+            # calibration session's window was doubled (calibration_dialog
+            # .py, "Doubled from 0.45s"): RAW gaze noise is temporally
+            # correlated over ~250-300ms (docs/RESEARCH_LOG.md, Finding 9),
+            # so a short window under-averages. Here there is also direct
+            # live evidence beyond that general reasoning: the user reported
+            # "не успеваю довести взгляд" (cannot bring gaze to the target
+            # in time) on a dense 25-point grid, and that session's own
+            # results showed exactly the pattern under-settling would
+            # produce -- accuracy near the grid's centre but visibly worse
+            # toward the edges/corners, i.e. specifically where saccades are
+            # largest and take longest to land and settle, while the settle
+            # window is the same fixed 0.55s regardless of jump size.
+            settle_seconds=0.90,
+            collect_seconds=0.90,
             min_samples_per_target=12,
         )
         self._last_sequence = -1

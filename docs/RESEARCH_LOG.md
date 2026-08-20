@@ -2184,3 +2184,103 @@ frames this analysis cannot see). 349 tests pass.
    with at least one pose-compensation mechanism actually engaging, that
    is the next real test of whether the correction meaningfully narrows
    this gap.
+
+
+---
+
+## Entry: 25-point benchmark under-settled saccades to large-jump targets, matching a direct user report; fixation CSV gives a live pose-drift baseline
+
+### Fixation CSV: a live, quantitative pose-drift baseline
+
+User recorded a one-point fixation while moving head on every axis except
+near/far, and separately reported "визуально разброс уменьшился" (spread
+looks smaller). Quantified from the recorded fixations
+(duration-weighted centroid as the best estimate of the true target,
+distance from it per fixation):
+
+```
+all 41 fixations:              median 56px   P95 234px   max 490px
+duration >= 0.5s only (n=22):  median 40px   P95 168px   max 242px
+```
+
+Median drift (40-56px) is much smaller than the pose-benchmark's own
+worst-case directional numbers this week (left/right pose error up to
+344px in earlier sessions), but P95/max are still large -- consistent with
+the already-established picture of *directional* (yaw-dominant) drift that
+spikes at specific head orientations rather than being uniform. No prior
+equivalent recording exists to compare against directly, so this is
+recorded here as the first live quantitative baseline for this specific
+test, not yet a measured before/after.
+
+### 25-point benchmark timing: fixed, but not the cause of the edge pattern
+
+User reported "неудобно проходить проверку на точность так как я тупо не
+успеваю довести взгляд" (uncomfortable to take the accuracy test because I
+literally do not have time to bring my gaze to the target).
+`BenchmarkDialog` (`benchmark_dialog.py`) used `settle_seconds=0.55,
+collect_seconds=0.75` with no evidence or reasoning recorded for either
+value -- the same *class* of under-sized window already found and fixed
+twice this week (main calibration session, pose-benchmark), both times
+using RAW gaze noise's ~250-300ms temporal correlation
+(docs/RESEARCH_LOG.md, Finding 9) as justification. Doubled to
+`settle_seconds=0.90, collect_seconds=0.90`, matching the target already
+validated for the main calibration session.
+
+Initially connected this to the user's separate observation that a still-
+head 25-point run is accurate near centre but worse at the edges, on the
+theory that larger saccades need more settle time. The user corrected this
+directly: they had enough time in that specific run; the edge pattern has
+a different cause. Retracted that connection -- the timing fix stands on
+its own evidence (the "не успеваю" report), the edge finding needed its
+own investigation.
+
+### The edge pattern is directional (left vs right), not radial (centre vs edge)
+
+Loaded the real recorded run (`benchmark-20260820-112316-918099.npz`) and
+computed the actual per-target-position error directly, rather than
+theorizing further:
+
+```
+leftmost column  (tx~205):  73-122 px  (consistently worse)
+rightmost column (tx~2355): 24-92 px   (consistently better)
+correlation(distance-from-centre, error) across the 25 regions: 0.30 (weak)
+```
+
+The weak correlation with simple eccentricity, against a clean, consistent
+left-worse-than-right split at matched eccentricity (e.g. two regions at
+the same distance from centre, one on each side, differ by 60+ px), rules
+out "far from centre is harder" as the explanation. This is a directional
+bias, not a radial one -- and it appeared in a *static* (still-head) test.
+
+This is the same left/right asymmetry already found repeatedly in dedicated
+pose-benchmark data throughout this week (raw drift larger for "left" than
+"right" across essentially every session analyzed) -- but this session's
+head was reportedly still, meaning the asymmetry is not purely a
+deliberate-head-turn artifact. Candidate causes not yet distinguished:
+residual micro head/neck orientation even under a "keep still" instruction;
+a genuine left/right asymmetry in the appearance-based gaze model's
+extreme-eccentricity accuracy; or the recorded camera-to-screen yaw
+misalignment (recent sessions have shown non-trivial camera yaw, e.g.
++11.3deg in one geometry readout) making one side of the screen a more
+oblique, harder viewing angle for the camera than the other. Not yet
+investigated further -- flagged as a concrete, evidenced lead rather than
+guessed at.
+
+### Verification
+
+349 tests pass; `test_benchmark_dialog.py` unaffected by the timing change
+(no test asserted the specific old values).
+
+### Next
+
+1. Live re-verification of the settle-time fix on its own merits (comfort
+   completing the test), independent of the edge question.
+2. Investigate the left/right directional asymmetry directly: does it
+   persist with camera yaw corrected to near-zero, or with the head
+   genuinely locked in place (e.g. chin rest) to rule out residual
+   micro-movement? This is now a concrete, data-backed lead connecting the
+   pose-benchmark's own left/right asymmetry to a static-test symptom, not
+   yet root-caused.
+3. Continued from prior entries: yaw-dominant pose drift remains the
+   larger, established problem; this may be the same underlying mechanism
+   showing up in a different test, not a separate issue.
