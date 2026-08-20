@@ -801,6 +801,26 @@ class PoseRobustnessSession:
     def pass_key(self) -> str:
         return self.protocol_step.pass_key
 
+    # A false confirmation-conflict was observed on a real session
+    # (docs/RESEARCH_LOG.md) whose recorded (accepted) "right"/"down" frames
+    # were completely unambiguous end to end -- only explainable by a
+    # candidate frame `accepts()` was about to reject (still transitioning
+    # toward the target amplitude right after the settle window ended, not
+    # there yet) carrying a delta whose sign had not caught up with the
+    # user's actual motion. Gating confirmation evidence on `accepts()`'s own
+    # accept/reject decision was tried and reverted: canonical_yaw/pitch is
+    # itself computed from the (possibly wrong) locked convention, so a
+    # genuine same-direction mistake makes the transformed value fail the
+    # target-amplitude check by construction, making the confirmation check
+    # unreachable for the exact case it exists to catch -- trading a false
+    # positive for silently getting the user stuck on an unsatisfiable step
+    # instead. Requiring more consecutive matching samples (5, vs the lock's
+    # own 3) instead raises the bar enough that a brief run of transitional
+    # frames is unlikely to satisfy it, while sustained genuine confusion
+    # (which would produce many consecutive wrong-signed frames, not just a
+    # handful right at a step transition) still will.
+    _CONFIRM_CONSECUTIVE_SAMPLES = 5
+
     def accepts(
         self,
         yaw: float,
@@ -846,9 +866,12 @@ class PoseRobustnessSession:
             if abs(yaw_delta) >= yaw_detection and yaw_delta != self._last_yaw_confirm_delta:
                 self._last_yaw_confirm_delta = yaw_delta
                 self._yaw_convention_confirm_evidence.append(math.copysign(1.0, yaw_delta))
-                self._yaw_convention_confirm_evidence = self._yaw_convention_confirm_evidence[-3:]
+                self._yaw_convention_confirm_evidence = self._yaw_convention_confirm_evidence[
+                    -self._CONFIRM_CONSECUTIVE_SAMPLES :
+                ]
                 if (
-                    len(self._yaw_convention_confirm_evidence) == 3
+                    len(self._yaw_convention_confirm_evidence)
+                    == self._CONFIRM_CONSECUTIVE_SAMPLES
                     and len(set(self._yaw_convention_confirm_evidence)) == 1
                     and self._yaw_convention_confirm_evidence[-1] == -self._yaw_convention
                 ):
@@ -886,10 +909,11 @@ class PoseRobustnessSession:
                 self._last_pitch_confirm_delta = pitch_delta
                 self._pitch_convention_confirm_evidence.append(math.copysign(1.0, pitch_delta))
                 self._pitch_convention_confirm_evidence = (
-                    self._pitch_convention_confirm_evidence[-3:]
+                    self._pitch_convention_confirm_evidence[-self._CONFIRM_CONSECUTIVE_SAMPLES :]
                 )
                 if (
-                    len(self._pitch_convention_confirm_evidence) == 3
+                    len(self._pitch_convention_confirm_evidence)
+                    == self._CONFIRM_CONSECUTIVE_SAMPLES
                     and len(set(self._pitch_convention_confirm_evidence)) == 1
                     and self._pitch_convention_confirm_evidence[-1] == -self._pitch_convention
                 ):

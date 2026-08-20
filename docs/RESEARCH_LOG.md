@@ -2081,3 +2081,106 @@ and calibrate again: check that a genuine second card appears mid-capture,
 and revisit the still-unconfirmed items from the previous two entries
 (screen-space head correction after ray stabilization, yaw-dominated pose
 drift, near/far translation drift).
+
+
+---
+
+## Entry: end-to-end 25-point testing confirms pose drift as the dominant remaining error; convention-conflict detector likely too trigger-happy
+
+### 25-point accuracy test: pose drift is now proven at the gaze-prediction level, not just internal diagnostics
+
+User ran two full 25-point accuracy benchmarks back to back: static (no head
+movement) and with normal head turns.
+
+```
+static:        median 47.8px  P95  70.4px
+head movement:  median 64.7px  P95 174.2px
+```
+
+P95 nearly triples under ordinary head movement. This is the first
+full-pipeline (not internal pose-benchmark diagnostic) confirmation that
+pose-dependent drift, not intrinsics/distance, is the dominant remaining
+accuracy problem -- consistent with every pose-benchmark measurement this
+week, now shown at the level that actually matters to the user.
+
+Distance this session, for reference, landed close to the tape measurement
+across every reference point checked (eye-center 770mm / face-center 773mm /
+raw translation 735mm / live HUD 733mm vs ~740mm true) -- not the current
+bottleneck.
+
+### Investigated: neither pose-compensation mechanism engaged this session
+
+The calibration dialog reported both "Стабилизация физического луча
+отклонена" (ray stabilization rejected -- did not reproduce across passes)
+and "Уточнение при движении головы пропущено: не удалось подтвердить
+направление движения" (the up/down|left/right convention-conflict detector,
+two entries back, declined to trust the data). Neither correction reached
+the model, so this session's 25-point results reflect fully uncompensated
+raw pose drift.
+
+Replayed this session's own recorded pose-benchmark data (`pose_steps`,
+`pose_features`) through the real `PoseRobustnessSession.accepts()` logic
+directly, frame by frame, in recording order. Every accepted "left"/"right"
+(yaw) and "up"/"down" (pitch) frame was completely unambiguous end to end --
+no sign flips, no noise -- yet the live session still flagged a conflict.
+The only frames `accepts()` processes but this session's data does not show
+are ones it *rejected* (never stored, so never appear in the recorded
+`pose_features`): `accepts()` computes convention-tracking deltas
+unconditionally, before deciding accept/reject, so a still-transitioning
+candidate frame right after the settle window ends -- one whose delta has
+not yet caught up with the user's actual motion, especially plausible in
+this session given unusually wide captured motion (yaw up to 24.8 deg,
+pitch swings to -30.68 deg) that takes correspondingly longer to physically
+execute than the fixed 0.5s settle window assumes -- can carry a
+transiently wrong-signed delta invisible to any inspection of the recorded
+data.
+
+### Fix, and a reverted first attempt
+
+First attempt: gate the confirmation-tracking code on `accepts()`'s own
+accept/reject decision (only count evidence from frames that will actually
+be stored). Reverted after re-deriving the algebra: `canonical_pitch` is
+computed *from* the (possibly wrong) locked convention itself, so a
+genuine same-direction mistake makes the transformed value fail the
+target-amplitude check by construction -- gating on `accepted` would make
+the confirmation check *unreachable* for the exact scenario it exists to
+catch, trading today's false positive for silently leaving the user stuck
+on an unsatisfiable step instead, with no clear signal why. Caught by
+recomputing what the two existing conflict tests (`test_pose_tilt_flags_
+conflict_when_down_moves_the_same_way_as_up`, `test_pose_turn_flags_
+conflict_when_right_moves_the_same_way_as_left`) would do under the
+"same-direction confusion" input they were built to test -- both failed
+under the gated version, which is what exposed the unreachability before it
+shipped.
+
+Instead: raised the number of consecutive matching samples required to
+declare a conflict from 3 to 5 (`_CONFIRM_CONSECUTIVE_SAMPLES`), leaving the
+underlying "left"/"up" locking blocks and the unconditional (not
+accept/reject-gated) evidence collection unchanged. A short run of
+transitional frames right after a step change is less likely to sustain 5
+consecutive matching wrong-signed readings than 3; genuine, sustained
+same-direction confusion (many consecutive frames, not just the first few
+after a transition) still will. This could not be directly verified against
+the exact rejected frames that caused tonight's false positive (they are
+never recorded, by design -- only accepted frames are persisted), so it
+remains an evidence-based mitigation, not a confirmed fix, pending the next
+live session.
+
+### Verification
+
+Both existing conflict tests updated to feed 5 consecutive same-sign
+samples instead of 3, matching the new threshold; re-ran the exact recorded
+session that showed the false conflict through the real `accepts()` logic
+frame by frame and confirmed no conflict on that data (as before -- the
+recorded/accepted frames were never the problem; this only bears on
+frames this analysis cannot see). 349 tests pass.
+
+### Next
+
+1. Live re-verification is the only way to confirm this actually fixes the
+   false positive, since the causal frames are unrecorded by design.
+2. Pose drift is now the clearly dominant, end-to-end-confirmed accuracy
+   problem (P95 70 -> 174px under head movement). Once a session records
+   with at least one pose-compensation mechanism actually engaging, that
+   is the next real test of whether the correction meaningfully narrows
+   this gap.

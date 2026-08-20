@@ -334,10 +334,15 @@ def test_pose_tilt_flags_conflict_when_down_moves_the_same_way_as_up() -> None:
         index for index, step in enumerate(session.steps) if step.pose.key == "down"
     )
     # Same sign, same direction as "up" measured -- the user did not tilt
-    # the opposite way this time.
+    # the opposite way this time. 5 consecutive matches
+    # (_CONFIRM_CONSECUTIVE_SAMPLES), not 3: a real session showed 3 was low
+    # enough for a brief run of post-settle transitional frames to trip a
+    # false conflict on otherwise-unambiguous data (docs/RESEARCH_LOG.md).
     session.accepts(2.0, 8.0)
     session.accepts(2.0, 8.1)
     session.accepts(2.0, 7.9)
+    session.accepts(2.0, 8.2)
+    session.accepts(2.0, 7.8)
 
     assert session.pitch_convention_conflict
 
@@ -361,6 +366,8 @@ def test_pose_turn_flags_conflict_when_right_moves_the_same_way_as_left() -> Non
     session.accepts(12.0, -1.0)
     session.accepts(12.1, -1.0)
     session.accepts(11.9, -1.0)
+    session.accepts(12.2, -1.0)
+    session.accepts(11.8, -1.0)
 
     assert session.yaw_convention_conflict
 
