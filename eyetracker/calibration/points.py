@@ -66,7 +66,27 @@ def dense_calibration_targets(monitor: MonitorGeometry) -> tuple[CalibrationTarg
     # The old eight-percent margin never taught the model the taskbar/menu
     # strip or the last few centimeters at either side. Four percent keeps the
     # complete target visible while directly anchoring normal edge UI use.
-    ratios = (0.04, 0.27, 0.50, 0.73, 0.96)
+    #
+    # That four percent was applied to width and height identically, which
+    # is not the same physical margin on a monitor that is not square: on a
+    # typical 598x336mm panel it is ~24mm from the left/right edge but only
+    # ~13mm from the top/bottom edge, so the trained grid anchors the
+    # vertical edges far more tightly than the horizontal ones -- reported
+    # live as the side points visibly sitting further from the screen edge
+    # than the top/bottom ones. Deriving both axes' ratios from one common
+    # absolute margin (the tighter, height-based one, so this can only pull
+    # points closer to the true edge, never further from it) makes the two
+    # axes anchor equally.
+    margin_mm = 0.04 * monitor.physical_height_mm
+    column_margin = margin_mm / monitor.physical_width_mm
+    row_margin = margin_mm / monitor.physical_height_mm
+
+    def _even_ratios(margin: float) -> tuple[float, float, float, float, float]:
+        step = (1.0 - 2.0 * margin) / 4.0
+        return tuple(margin + index * step for index in range(5))
+
+    column_ratios = _even_ratios(column_margin)
+    row_ratios = _even_ratios(row_margin)
     spiral = (
         (2, 2),
         (2, 1),
@@ -96,8 +116,8 @@ def dense_calibration_targets(monitor: MonitorGeometry) -> tuple[CalibrationTarg
     )
     return tuple(
         CalibrationTarget(
-            monitor.pixel_width * ratios[column],
-            monitor.pixel_height * ratios[row],
+            monitor.pixel_width * column_ratios[column],
+            monitor.pixel_height * row_ratios[row],
             "center" if (row, column) == (2, 2) else f"dense-{row}-{column}",
         )
         for row, column in spiral

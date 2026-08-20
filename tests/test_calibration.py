@@ -432,6 +432,28 @@ def test_target_sets_use_distinct_validation_locations() -> None:
     assert final_positions.isdisjoint(rescue_positions)
 
 
+def test_dense_grid_edge_margin_is_physically_equal_on_both_axes() -> None:
+    """A margin ratio applied identically to width and height is not the
+    same physical distance from the edge on a non-square monitor -- reported
+    live as the left/right dense-grid points visibly sitting further from
+    the screen edge than the top/bottom ones. Both axes' nearest points
+    should sit the same physical distance (mm) from their respective edges.
+    """
+    monitor = _monitor()
+    dense = dense_calibration_targets(monitor)
+    xs = sorted({point.x for point in dense})
+    ys = sorted({point.y for point in dense})
+    left_margin_mm = xs[0] / monitor.pixel_width * monitor.physical_width_mm
+    right_margin_mm = (monitor.pixel_width - xs[-1]) / monitor.pixel_width * monitor.physical_width_mm
+    top_margin_mm = ys[0] / monitor.pixel_height * monitor.physical_height_mm
+    bottom_margin_mm = (
+        (monitor.pixel_height - ys[-1]) / monitor.pixel_height * monitor.physical_height_mm
+    )
+    assert left_margin_mm == pytest.approx(right_margin_mm, abs=0.1)
+    assert left_margin_mm == pytest.approx(top_margin_mm, abs=0.1)
+    assert left_margin_mm == pytest.approx(bottom_margin_mm, abs=0.1)
+
+
 def test_dense_appearance_model_round_trips_and_uses_target_balanced_anchors() -> None:
     monitor = _monitor()
     targets = dense_calibration_targets(monitor)

@@ -383,6 +383,10 @@ def test_automatic_intrinsics_session_does_not_complete_on_rotation_only_capture
     assert session.coverage_deg[1] >= 12.0
     assert session.depth_coverage_mm < 60.0
     assert not session.complete
+    # Rotation/image coverage were satisfied, so the session should already
+    # have advanced to asking specifically for depth motion, not still be
+    # showing the rotation instruction the user already completed.
+    assert session.phase == "depth"
 
 
 def test_automatic_intrinsics_session_completes_with_near_far_coverage() -> None:
@@ -411,3 +415,18 @@ def test_automatic_intrinsics_session_completes_with_near_far_coverage() -> None
 
     assert session.depth_coverage_mm >= 60.0
     assert session.complete
+    assert session.phase == "depth"
+
+
+def test_automatic_intrinsics_session_starts_in_the_rotate_phase() -> None:
+    """calibration_dialog.py picks its instruction text from `phase`: "rotate"
+    before rotation/image coverage are satisfied, "depth" after. A session
+    that has barely started (one frame, no meaningful rotation yet) must
+    still be asking the user to rotate, not to lean -- the opposite order
+    would show "now lean closer/farther" before the user has done anything.
+    """
+    session = AutomaticIntrinsicsSession(settle_seconds=0.0, min_samples=20)
+    now = session._started + 0.1
+    session.update(_intrinsics_capture_result(1, 0.0, 0.0, 590.0, now), now=now)
+
+    assert session.phase == "rotate"

@@ -282,12 +282,23 @@ class CalibrationDialog(QDialog):
         yaw, pitch = self.intrinsics_session.coverage_deg
         coverage_x, coverage_y = self.intrinsics_session.image_coverage
         depth = self.intrinsics_session.depth_coverage_mm
-        return (
-            self._tr(
-                "Keep looking at the center dot, slowly trace one small circle with your "
-                "head, and lean a little closer then farther from the screen."
+        # Two sequential, single-purpose instructions rather than one
+        # combined sentence: a combined instruction let rotation alone
+        # satisfy the depth requirement often enough (via incidental depth
+        # change from rotating) that users completed the capture without
+        # ever consciously leaning closer/farther, defeating its purpose.
+        if self.intrinsics_session.phase == "rotate":
+            instruction = self._tr(
+                "Keep looking at the center dot and slowly trace one small circle with "
+                "your head."
             )
-            + f" Views {len(self.intrinsics_session.observations)}/"
+        else:
+            instruction = self._tr(
+                "Now keep looking at the center dot and lean a little closer to the "
+                "screen, then a little farther away."
+            )
+        return (
+            instruction + f" Views {len(self.intrinsics_session.observations)}/"
             f"{self.intrinsics_session.min_samples}, yaw {yaw:.0f}/18 deg, "
             f"pitch {pitch:.0f}/12 deg, image X {coverage_x:.0%}/5%, "
             f"Y {coverage_y:.0%}/4%, depth {depth:.0f}/60 mm."
@@ -348,10 +359,10 @@ class CalibrationDialog(QDialog):
             self._show_instruction(
                 self._tr("Automatic optical self-calibration"),
                 self._tr(
-                    "Keep looking at the center dot, slowly trace one small circle with your "
-                    "head, and lean a little closer then farther from the screen. This "
-                    "estimates the camera matrix from face motion; no calibration board is "
-                    "needed."
+                    "First slowly trace one small circle with your head, then lean a "
+                    "little closer to the screen and a little farther away -- keep "
+                    "looking at the center dot throughout. This estimates the camera "
+                    "matrix from face motion; no calibration board is needed."
                 ),
             )
         else:

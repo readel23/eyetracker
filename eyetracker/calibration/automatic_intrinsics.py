@@ -201,6 +201,18 @@ class AutomaticIntrinsicsSession:
         self.complete = False
         self.timed_out = False
         self.failure_reason = ""
+        # A user reading one combined "trace a circle and lean closer then
+        # farther" instruction can satisfy it by only rotating -- rotation
+        # alone still reaches the depth_coverage_mm requirement often enough
+        # (via incidental depth changes from the rotation itself) to complete
+        # without the user ever consciously leaning, defeating the point of
+        # asking for it. Splitting into two sequential, single-purpose
+        # instructions removes that ambiguity: "rotate" is shown until
+        # rotation/image coverage are satisfied, then "depth" is shown for
+        # whatever is still missing. This only changes which instruction
+        # calibration_dialog.py displays; the completion requirement itself
+        # (both coverages, checked in update() below) is unchanged.
+        self.phase = "rotate"
         self._started = time.monotonic()
         self._last_timestamp = float("-inf")
         self._last_sequence = -1
@@ -331,12 +343,16 @@ class AutomaticIntrinsicsSession:
         self.observations.append(observation)
         self._last_timestamp = result.timestamp_unix
         yaw, pitch = self.coverage_deg
-        self.complete = bool(
-            len(self.observations) >= self.min_samples
-            and yaw >= 18.0
-            and pitch >= 12.0
+        rotation_satisfied = bool(
+            yaw >= 18.0 and pitch >= 12.0
             and self.image_coverage[0] >= 0.05
             and self.image_coverage[1] >= 0.04
+        )
+        if self.phase == "rotate" and rotation_satisfied:
+            self.phase = "depth"
+        self.complete = bool(
+            len(self.observations) >= self.min_samples
+            and rotation_satisfied
             and self.depth_coverage_mm >= 60.0
         )
 

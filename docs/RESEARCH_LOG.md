@@ -1705,3 +1705,113 @@ branch, so the recorded call list would be empty). 343 tests pass (1 new).
 2. Unaddressed: near/far drift (+29/+36 px), newly identified here.
 3. BA remains deferred pending 1-2 more depth-covered sessions to judge fx
    stability, per the reasoning above.
+
+---
+
+## Entry: three live runs -- app was running stale code, same-sitting fx instability now proven, two UX fixes
+
+### The pose-refinement fix from the previous entry was not actually tested
+
+Run 3 (`calibration-20260820-075213-821085.npz`) displayed "Screen-space head
+correction was skipped because the physical ray was stabilized first" --
+this exact string no longer exists anywhere in the source tree (confirmed by
+grep across `eyetracker/`), so the running process was loaded before that
+commit landed. Desktop Python processes do not hot-reload; the editable
+install correctly points at this checkout, so the fix itself was not wrong,
+it just was not running yet. Flagged to the user: needs a full app restart,
+not just another calibration attempt, for any of today's commits to take
+effect.
+
+### Two of the safety mechanisms built this session worked as intended
+
+Run 1 showed "не удалось подтвердить направление движения" -- the
+up/down|left/right convention cross-check (two entries back in this log)
+correctly detected the ambiguity and declined a compensation it could not
+trust, rather than silently mislabeling the rest of the session. Run 2 failed
+outright at RAW confirmation (P95 repeatability 129 > 122 px) -- the existing
+gate correctly rejected a session whose own repeated measurements did not
+agree with each other, plausibly because the now-wider capture motion (yaw up
+to ~57 deg observed today, vs ~25-41 deg in earlier sessions) adds more
+opportunity for within-session inconsistency. Neither needed a code change;
+both are the "reject rather than silently absorb" pattern already established
+this session doing its job.
+
+### fx instability is now proven within a single sitting, not just across days
+
+Runs 1 and 3 (9 minutes apart, same camera, same user, both with adequate
+recorded depth spread -- 63mm and 70mm, both comfortably over the 60mm gate --
+and comparable fit quality, rms 4.4 vs 4.2 px):
+
+```
+run 1: fx/fy 1475.5/1405.9  face_scale 0.856  eye-distance 681.7mm vs 680mm tape (+0.3%)
+run 3: fx/fy 1640.3/1575.9  face_scale 0.859  eye-distance 777.7mm vs 710mm tape (+9.5%)
+```
+
+face_scale is tight (0.3% apart) -- consistent with earlier findings that the
+iris-anchored measurement itself is reliable. fx swung 11.2% between two
+back-to-back sessions with equally good depth coverage and equally passing
+fit-quality gates, and that swing propagated directly into distance error:
+run 1 essentially perfect, run 3 off by nearly 10%. This is the exact
+condition set out two entries back as the trigger for actually building
+bundle adjustment ("if fx still swings [with adequate depth data], it is
+worth it") -- near/far coverage fixed the *achievable* accuracy but not
+run-to-run *stability*. Reported to the user as the strongest evidence yet
+for proceeding with BA; not yet implemented.
+
+### Fix: split the combined rotate+lean instruction into two sequential ones
+
+User noticed that simply rotating the head (no deliberate leaning) still
+completed the intrinsics capture -- rotation alone was producing enough
+incidental depth change (both runs' recorded 63-70mm exceed the 60mm gate)
+to satisfy the requirement without the user consciously performing it,
+undermining the point of asking for genuine near/far motion explicitly.
+Added `AutomaticIntrinsicsSession.phase` ("rotate" -> "depth", transitioning
+once yaw/pitch/image coverage are satisfied); `calibration_dialog.py` now
+shows a single-purpose instruction per phase instead of one combined
+sentence, and the intro card describes the two steps in sequence rather than
+simultaneously. The completion requirement itself is unchanged -- this only
+changes which instruction is displayed when.
+
+### Fix: dense-grid edge margin was not physically equal on both axes
+
+Second live observation: "боковые точки дальше от краёв экрана чем верхние и
+нижние" (side points sit further from the screen edge than top/bottom ones).
+`dense_calibration_targets` (`points.py`) applied the same 4% margin ratio to
+width and height identically -- on the ~598x336mm monitor in these sessions
+that is ~24mm from the left/right edge but only ~13mm from top/bottom, so
+the trained grid anchored the vertical edges far more tightly than the
+horizontal ones. The same shared-ratio pattern exists in every other target
+function in that file (`geometry_foundation_targets`,
+`calibration_targets`, `validation_targets`, etc.) -- deliberately left
+those untouched and fixed only `dense_calibration_targets`, the grid that
+actually trains the model and the one flagged live; touching every target
+set at once would be a much larger, less-tested change for a benefit not yet
+established elsewhere.
+
+Derived both axes' ratios from one common absolute margin (the tighter,
+height-based value, so the fix can only pull points closer to the true edge,
+never push them further away) instead of one shared ratio. Verified
+numerically: left/right/top/bottom margins now agree to within 0.01mm on a
+1920x1080/531x299mm monitor (previously ~24mm horizontal vs ~13mm vertical).
+
+### Verification
+
+Neither `AutomaticIntrinsicsSession.phase` nor the dense-grid margin
+symmetry had a natural existing test. Added
+`test_automatic_intrinsics_session_starts_in_the_rotate_phase` and extended
+the existing rotation-only/near-far-coverage tests to assert the phase
+transitions correctly; added
+`test_dense_grid_edge_margin_is_physically_equal_on_both_axes`, asserting
+left/right/top/bottom margins agree to within 0.1mm on the standard
+non-square test monitor. 345 tests pass (4 new).
+
+### Next
+
+1. User needs to fully restart the app before the previous entry's
+   pose-refinement fix (or anything else from today) can be observed live.
+2. fx instability now has same-sitting evidence with adequate depth coverage
+   on both runs -- proceed to implement the bundle-adjustment solver as an
+   experimental path, per the user's original conditional approval, rather
+   than waiting for further sessions.
+3. Unaddressed from two entries back: near/far translation drift (+29/+36 px
+   in that session), still open.
