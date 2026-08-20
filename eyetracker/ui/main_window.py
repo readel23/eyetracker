@@ -1457,6 +1457,13 @@ class MainWindow(QMainWindow):
                 f"{self.model_status.text()} · {self._tr('Camera backend')}: "
                 f"{active_device.backend}"
             )
+        if active_device is not None and active_device.exposure_locked is not None:
+            lock_label = (
+                self._tr("locked") if active_device.exposure_locked else self._tr("auto")
+            )
+            self.model_status.setText(
+                f"{self.model_status.text()} · {self._tr('Exposure')}: {lock_label}"
+            )
         if calibration_metrics is not None:
             self.calibration_status.setText(
                 f"{calibration_quality_grade(calibration_metrics, monitor)} · "

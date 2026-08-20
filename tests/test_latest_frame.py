@@ -4,6 +4,7 @@ import unittest
 
 import cv2
 import numpy as np
+import pytest
 
 from eyetracker.camera.camera_manager import CameraManager
 from eyetracker.camera.frame import CameraFrame
@@ -120,5 +121,89 @@ def test_camera_falls_back_when_first_backend_returns_black(monkeypatch) -> None
         assert manager.active_device is not None
         assert manager.active_device.backend == "DirectShow"
         assert manager.latest_frame() is not None
+    finally:
+        manager.stop()
+
+
+class _UnlimitedFakeCapture(_FakeCapture):
+    """Unlike _FakeCapture, keeps returning frames after the first read --
+    needed to exercise the post-signal-check settle period _lock_exposure
+    reads through before writing camera controls.
+    """
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        self.first = False
+        return True, self.image.copy()
+
+
+class _AutoExposureStuckCapture(_UnlimitedFakeCapture):
+    """Models a driver that reports success but silently ignores
+    CAP_PROP_AUTO_EXPOSURE -- the exact MSMF-on-Windows failure mode
+    _lock_exposure's readback verification exists to catch.
+    """
+
+    def set(self, key: int, value: float) -> bool:
+        if key == cv2.CAP_PROP_AUTO_EXPOSURE:
+            return True  # accepted, but silently not applied
+        self.properties[key] = value
+        return True
+
+
+def test_lock_exposure_uses_dshow_convention_and_verifies_the_readback() -> None:
+    capture = _UnlimitedFakeCapture(np.full((720, 1280, 3), 90, dtype=np.uint8))
+
+    locked, last_frame = CameraManager._lock_exposure(capture, cv2.CAP_DSHOW)
+
+    assert locked
+    assert capture.properties[cv2.CAP_PROP_AUTO_EXPOSURE] == pytest.approx(0.25)
+    assert last_frame is not None
+
+
+def test_lock_exposure_uses_msmf_convention() -> None:
+    capture = _UnlimitedFakeCapture(np.full((720, 1280, 3), 90, dtype=np.uint8))
+
+    locked, _ = CameraManager._lock_exposure(capture, cv2.CAP_MSMF)
+
+    assert locked
+    assert capture.properties[cv2.CAP_PROP_AUTO_EXPOSURE] == pytest.approx(0.0)
+
+
+def test_lock_exposure_reports_unlocked_when_the_driver_ignores_the_request() -> None:
+    # DSHOW specifically: its manual value (0.25) cannot be confused with a
+    # missing/default property readback (0.0), so this is the one backend
+    # where the readback can actually distinguish "ignored" from "locked".
+    # MSMF's own manual value is 0.0, identical to a fake/missing readback's
+    # default -- see _lock_exposure's docstring for why that backend's
+    # verification is inherently weaker, not a gap in this test.
+    capture = _AutoExposureStuckCapture(np.full((720, 1280, 3), 90, dtype=np.uint8))
+
+    locked, _ = CameraManager._lock_exposure(capture, cv2.CAP_DSHOW)
+
+    assert not locked
+
+
+def test_camera_manager_records_exposure_lock_status_on_the_active_device(monkeypatch) -> None:
+    capture = _UnlimitedFakeCapture(np.full((720, 1280, 3), 90, dtype=np.uint8))
+    monkeypatch.setattr("eyetracker.camera.camera_manager.cv2.VideoCapture", lambda *_: capture)
+    manager = CameraManager(CameraConfig(width=1280, height=720))
+
+    manager.start()
+    try:
+        assert manager.active_device is not None
+        assert manager.active_device.exposure_locked is True
+    finally:
+        manager.stop()
+
+
+def test_camera_manager_skips_locking_when_disabled_in_config(monkeypatch) -> None:
+    capture = _UnlimitedFakeCapture(np.full((720, 1280, 3), 90, dtype=np.uint8))
+    monkeypatch.setattr("eyetracker.camera.camera_manager.cv2.VideoCapture", lambda *_: capture)
+    manager = CameraManager(CameraConfig(width=1280, height=720, lock_exposure=False))
+
+    manager.start()
+    try:
+        assert manager.active_device is not None
+        assert manager.active_device.exposure_locked is None
+        assert cv2.CAP_PROP_AUTO_EXPOSURE not in capture.properties
     finally:
         manager.stop()

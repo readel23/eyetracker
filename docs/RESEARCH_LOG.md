@@ -2284,3 +2284,109 @@ guessed at.
 3. Continued from prior entries: yaw-dominant pose drift remains the
    larger, established problem; this may be the same underlying mechanism
    showing up in a different test, not a separate issue.
+
+
+---
+
+## Entry: Stage 0 (measurement leakage) and Stage 1.1 (exposure/WB lock) of the accuracy plan
+
+User asked for a concrete plan toward 10px (still) / 30px (moving) accuracy
+targets. Physical framing: at ~700mm, 10px is ~0.19deg, 30px ~0.57deg --
+tighter than Tobii Eye Tracker 5's own ~0.5deg spec, on a webcam. The
+already-measured noise floor (Finding 9: 12.7px median even at 3s of
+averaging) makes 10px unreachable by algorithm work alone without first
+reducing noise at the source. Two concrete, approved first steps:
+
+### Stage 0: two calibration-quality dialog numbers were leaking train/test data
+
+`_apply_global_bias_refinement` and `_apply_late_session_recenter`
+(`calibration_dialog.py`) both fit a rigid screen-space offset from
+`validation.observations`, then "confirmed" it improved
+`validation.geometry_samples` -- the same underlying capture reprojected
+through the candidate model, not independent data. This is exactly the
+train-on-test leak the project's rules were written to prevent, and is a
+real, plausible part of why calibration's own reported accuracy (23px) and
+the independent 25-point benchmark's (67px) disagreed this much.
+
+Added `_cross_validated_screen_bias`, shared by both call sites: splits the
+capture into two interleaved folds (even/odd sample index), fits an offset
+from each fold independently, and only returns a (combined, full-data) offset
+if each fold's own offset demonstrably improves the *other* fold's held-out
+data -- the same bidirectional fit-on-one-half/confirm-on-the-other pattern
+already used for ray stabilization and head-pose refinement in this file.
+Acceptance thresholds (0.82 score ratio, p95 non-regression) and each call
+site's own offset-size/dispersion bounds are unchanged -- only what data
+feeds the check changed, not how strict it is.
+
+Both call sites previously had no or fragile test coverage (the existing
+late-recenter test mocked `calculate_validation_metrics` to always return
+the same fixed value regardless of input, which happened to still pass
+under the old single-fit code but silently broke under real cross-
+validation, where the mock could no longer tell two different folds apart).
+Rewrote it with real, unmocked `GeometryValidationSample`/`observations_for_
+model`/`calculate_validation_metrics`, added a negative case (two folds with
+genuinely different, non-generalizing drifts, which must be rejected even
+though each looks fine against its own data -- the exact leak this replaces),
+and a focused test for the `_apply_global_bias_refinement` call site.
+
+Not yet fully investigated: whether fixing this leak, by itself, closes
+most of the 23px-vs-67px gap, or whether other factors (different point
+sets, session timing, the left/right asymmetry from the previous entry)
+also contribute. Needs a live session to observe post-fix.
+
+### Stage 1.1: camera exposure/gain/white-balance were never locked
+
+No code anywhere in this project set any camera control beyond resolution/
+FPS/buffer size -- capture ran in full continuous auto-exposure/AWB the
+entire time. RAW gaze noise was already measured (Finding 9) to be
+temporally correlated over ~250-300ms, matching typical AGC/AE convergence
+timescales -- a live, previously unaddressed noise source.
+
+Added `CameraManager._lock_exposure`: after backend selection confirms a
+real signal, reads ~20 more frames (comfortable margin over the measured
+correlation window) to let auto-exposure/white-balance converge, then
+writes the backend-appropriate manual-mode value (DirectShow's OpenCV
+binding uses the fractional 0.25-manual/0.75-auto V4L2-style convention;
+Media Foundation uses a plain 0/1 flag -- writing the wrong one to the
+right backend has been reported to sometimes toggle the opposite state) and
+explicitly holds the just-converged exposure/white-balance-temperature
+values, since some drivers reset to a fixed default the instant auto is
+disabled rather than freezing at the current reading. New `CameraConfig.
+lock_exposure: bool = True` (toggleable, since this changes runtime camera
+behavior and a bad interaction with some driver could plausibly make image
+quality worse, not better, for a specific setup).
+
+Verification is honestly incomplete by design, not oversight: the property
+readback that confirms the lock took effect cannot always distinguish
+"genuinely locked" from "the property is unsupported and always reads back
+a default" -- concretely, on MSMF (this project's primary Windows backend)
+the manual value is 0.0, identical to a fake/missing readback's own
+default, so a driver that silently ignores the request there cannot be
+told apart from one that honoured it, using this check alone. DSHOW's
+manual value (0.25) has no such collision and can be verified cleanly.
+Surfaced `CameraDevice.exposure_locked: bool | None` (None = locking not
+attempted) in the main window's status line next to the existing camera-
+backend readout, so this is at least observable rather than a silent,
+unverifiable assumption. The only fully conclusive check is re-measuring
+RAW gaze noise's temporal correlation live and seeing whether it shrinks.
+
+### Verification
+
+356 tests pass (5 new for the cross-validated bias helper, 5 new for
+exposure locking, including one that specifically reproduces the MSMF
+readback ambiguity via a fake driver that reports success while silently
+ignoring the request).
+
+### Next
+
+1. Live: does calibration's own reported accuracy now track the
+   independent 25-point benchmark's more closely (Stage 0)? Does the model
+   status line show "Exposure: locked", and does RAW gaze noise's temporal
+   correlation shrink from the ~250-300ms baseline (Stage 1.1)?
+2. If exposure locking makes image quality visibly worse for this camera/
+   lighting (too dark/bright, since a bad auto-converged starting point
+   would now be held for the whole session instead of continuing to adapt),
+   `CameraConfig.lock_exposure=False` is the immediate rollback.
+3. Continue the agreed plan: sensor resolution/lighting (Stage 1.2-1.3),
+   then the pose-leakage work (Stage 2) once noise-floor changes are
+   measured, not assumed.

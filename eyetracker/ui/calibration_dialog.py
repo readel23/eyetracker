@@ -1581,30 +1581,102 @@ class CalibrationDialog(QDialog):
             self._message,
         )
 
+    def _cross_validated_screen_bias(
+        self,
+        geometry_samples,
+        base_model,
+        *,
+        min_offset_px: float,
+        max_offset_px: float,
+        max_dispersion_px: float,
+    ):
+        """Fit a rigid screen-space offset from a held-out split of one
+        capture, so its reported improvement is never measured on the same
+        data the offset was derived from.
+
+        Both call sites below used to fit the offset from `validation.
+        observations` and then "confirm" it improved `validation.
+        geometry_samples` -- the same underlying capture reprojected through
+        the candidate model, not independent data (docs/RESEARCH_LOG.md).
+        Mirrors the bidirectional fit-on-one-half/confirm-on-the-other
+        pattern already used for ray stabilization and head-pose refinement
+        in this file: only returns an offset (fit on the full sample set,
+        for the most data-efficient final estimate) once each half's own
+        offset demonstrably improves the *other* half's held-out data.
+        """
+
+        def fit_offset(observations):
+            if len(observations) < 4:
+                return None
+            residuals = np.asarray(
+                [
+                    [obs.target.x - obs.predicted_x, obs.target.y - obs.predicted_y]
+                    for obs in observations
+                ],
+                dtype=np.float64,
+            )
+            offset = np.median(residuals, axis=0)
+            dispersion = float(np.median(np.linalg.norm(residuals - offset, axis=1)))
+            size = float(np.linalg.norm(offset))
+            if not min_offset_px <= size <= max_offset_px or dispersion > max_dispersion_px:
+                return None
+            return offset
+
+        def improves(offset, eval_samples, baseline_observations):
+            if not baseline_observations:
+                return False
+            baseline_metrics = calculate_validation_metrics(
+                baseline_observations, self.monitor, self.all_samples
+            )
+            candidate = ScreenBiasCalibrationModel(base_model, offset)
+            candidate_observations = observations_for_model(eval_samples, candidate)
+            if not candidate_observations:
+                return False
+            candidate_metrics = calculate_validation_metrics(
+                candidate_observations, self.monitor, self.all_samples
+            )
+            baseline_score = (
+                baseline_metrics.median_error_px + 0.25 * baseline_metrics.p95_error_px
+            )
+            candidate_score = (
+                candidate_metrics.median_error_px + 0.25 * candidate_metrics.p95_error_px
+            )
+            return not (
+                candidate_score > baseline_score * 0.82
+                or candidate_metrics.p95_error_px > baseline_metrics.p95_error_px
+            )
+
+        fold_a = geometry_samples[0::2]
+        fold_b = geometry_samples[1::2]
+        obs_a = observations_for_model(fold_a, base_model)
+        obs_b = observations_for_model(fold_b, base_model)
+        offset_a = fit_offset(obs_a)
+        offset_b = fit_offset(obs_b)
+        if offset_a is None or offset_b is None:
+            return None
+        if not (improves(offset_a, fold_b, obs_b) and improves(offset_b, fold_a, obs_a)):
+            return None
+        return fit_offset(observations_for_model(geometry_samples, base_model))
+
     def _apply_global_bias_refinement(self) -> None:
-        """Remove a repeatable session-wide offset on selection data only."""
+        """Remove a repeatable session-wide offset, cross-validated on a
+        held-out split of the same capture."""
         assert self.validation is not None
         if not hasattr(self._model, "predict"):
             return
-        observations = list(self.validation.observations)
-        if len(observations) < 5:
-            return
-        residuals = np.asarray(
-            [
-                [
-                    observation.target.x - observation.predicted_x,
-                    observation.target.y - observation.predicted_y,
-                ]
-                for observation in observations
-            ],
-            dtype=np.float64,
+        offset = self._cross_validated_screen_bias(
+            self.validation.geometry_samples,
+            self._model,
+            min_offset_px=8.0,
+            max_offset_px=180.0,
+            max_dispersion_px=85.0,
         )
-        offset = np.median(residuals, axis=0)
-        dispersion = float(np.median(np.linalg.norm(residuals - offset, axis=1)))
-        if np.linalg.norm(offset) < 8.0 or np.linalg.norm(offset) > 180.0 or dispersion > 85.0:
+        if offset is None:
             return
         candidate = ScreenBiasCalibrationModel(self._model, offset)
         candidate_observations = observations_for_model(self.validation.geometry_samples, candidate)
+        if not candidate_observations:
+            return
         candidate_metrics = calculate_validation_metrics(
             candidate_observations,
             self.monitor,
@@ -2286,26 +2358,19 @@ class CalibrationDialog(QDialog):
 
     def _apply_late_session_recenter(self, baseline_metrics: CalibrationMetrics) -> bool:
         assert self.validation is not None
-        observations = list(self.validation.observations)
-        if len(observations) < 7:
-            return False
-        residuals = np.asarray(
-            [
-                [
-                    observation.target.x - observation.predicted_x,
-                    observation.target.y - observation.predicted_y,
-                ]
-                for observation in observations
-            ],
-            dtype=np.float64,
+        offset = self._cross_validated_screen_bias(
+            self.validation.geometry_samples,
+            self._model,
+            min_offset_px=10.0,
+            max_offset_px=450.0,
+            max_dispersion_px=100.0,
         )
-        offset = np.median(residuals, axis=0)
-        dispersion = float(np.median(np.linalg.norm(residuals - offset, axis=1)))
-        offset_size = float(np.linalg.norm(offset))
-        if not 10.0 <= offset_size <= 450.0 or dispersion > 100.0:
+        if offset is None:
             return False
         candidate = ScreenBiasCalibrationModel(self._model, offset)
         candidate_observations = observations_for_model(self.validation.geometry_samples, candidate)
+        if not candidate_observations:
+            return False
         candidate_metrics = calculate_validation_metrics(
             candidate_observations,
             self.monitor,

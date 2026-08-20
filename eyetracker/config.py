@@ -26,6 +26,21 @@ class CameraConfig:
     height: int = 720
     fps: int = 60
     max_probe_index: int = 8
+    # Continuous auto-exposure/gain/white-balance hunting is a live,
+    # unaddressed source of gaze noise: RAW gaze error was measured earlier
+    # to be temporally correlated over ~250-300ms (docs/RESEARCH_LOG.md,
+    # Finding 9), matching typical AGC/AE convergence timescales, and no
+    # code anywhere in this project locks any camera control -- capture ran
+    # in full auto the whole time. Letting auto-exposure/WB converge once at
+    # startup, then locking them for the rest of the session, targets this
+    # directly. Toggleable because CAP_PROP_AUTO_EXPOSURE's semantics are
+    # backend- and driver-dependent and known to be unreliable through
+    # OpenCV's MSMF backend on Windows specifically (this project's primary
+    # backend) -- CameraManager verifies the lock actually took effect
+    # rather than trusting cv2's own (often falsely successful) return
+    # value, but a driver that silently ignores the request entirely still
+    # needs a way to fall back to always-auto.
+    lock_exposure: bool = True
 
 
 @dataclass(frozen=True, slots=True)

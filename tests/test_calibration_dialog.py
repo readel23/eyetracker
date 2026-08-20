@@ -17,7 +17,7 @@ from eyetracker.calibration.physical_foundation import PhysicalAnchorQualityErro
 from eyetracker.calibration.points import CalibrationTarget
 from eyetracker.calibration.profile import CalibrationMetrics
 from eyetracker.calibration.session import CollectionPhase
-from eyetracker.calibration.validation import ValidationObservation
+from eyetracker.calibration.validation import GeometryValidationSample, ValidationObservation
 from eyetracker.screen.geometry import MonitorGeometry
 from eyetracker.ui.calibration_dialog import CalibrationDialog
 
@@ -1058,39 +1058,134 @@ def test_adaptive_holdout_reselects_family_before_final_rescue(monkeypatch) -> N
     app.processEvents()
 
 
-def test_late_recenter_accepts_large_uniform_vertical_drift_with_confirmation(
-    monkeypatch,
-) -> None:
+def test_late_recenter_accepts_large_uniform_vertical_drift_with_confirmation() -> None:
+    """The offset must be cross-validated on a held-out split of the same
+    capture (docs/RESEARCH_LOG.md: an earlier version fit the offset from
+    `validation.observations` and then "confirmed" it improved `validation.
+    geometry_samples` -- the same underlying capture, not independent data).
+    Uses real (unmocked) observations_for_model/calculate_validation_metrics
+    so the test actually exercises the fold split, not a mock that cannot
+    tell the two folds apart.
+    """
     app = QApplication.instance() or QApplication([])
-    base_model = SimpleNamespace(comparison_results=[])
+
+    def _predict(features: np.ndarray) -> np.ndarray:
+        # A repeatable session-wide drift: every sample's raw prediction is
+        # offset (-80, +190) from its own target, regardless of which target
+        # or which half of the capture it falls in.
+        return np.asarray([features[0] - 80.0, features[1] + 190.0])
+
+    base_model = SimpleNamespace(comparison_results=[], predict=_predict, is_fitted=True)
     pipeline = _FakePipeline(base_model)
     dialog = CalibrationDialog(_FakeTracker(pipeline), _monitor())  # type: ignore[arg-type]
     dialog._model = base_model
-    observations = []
+    samples = []
     for index in range(7):
         target = CalibrationTarget(300.0 + index * 180.0, 500.0, f"late-{index}")
-        observations.append(ValidationObservation(target, target.x - 80.0, target.y + 190.0, 600.0))
-    dialog.validation = SimpleNamespace(
-        observations=observations,
-        geometry_samples=[object()] * 7,
-    )
-    monkeypatch.setattr(
-        "eyetracker.ui.calibration_dialog.observations_for_model",
-        lambda *args, **kwargs: [
-            ValidationObservation(item.target, item.target.x, item.target.y, 600.0)
-            for item in observations
-        ],
-    )
-    monkeypatch.setattr(
-        "eyetracker.ui.calibration_dialog.calculate_validation_metrics",
-        lambda *args, **kwargs: _metrics(20.0, 40.0),
-    )
+        for _ in range(6):
+            samples.append(
+                GeometryValidationSample(
+                    target=target,
+                    features=np.asarray([target.x, target.y]),
+                    gaze_origin=np.zeros(3),
+                    gaze_direction=np.asarray([0.0, 0.0, -1.0]),
+                    confidence=1.0,
+                    distance_mm=600.0,
+                )
+            )
+    dialog.validation = SimpleNamespace(observations=[], geometry_samples=samples)
 
     accepted = dialog._apply_late_session_recenter(_metrics(200.0, 260.0))
 
     assert accepted
     assert pipeline.model is dialog._model
     assert np.asarray(dialog._model.offset_px) == pytest.approx([80.0, -190.0])
+    dialog.reject()
+    app.processEvents()
+
+
+def test_late_recenter_rejects_an_offset_that_does_not_cross_validate() -> None:
+    """Half the capture shows one drift, the other half a different, larger
+    one -- not a repeatable session-wide offset. Each half's own fit should
+    fail to improve the *other* half's held-out data, so the correction
+    must be rejected even though it would have looked fine fit and checked
+    against its own data (the leak this cross-validation replaced).
+    """
+    app = QApplication.instance() or QApplication([])
+    call_count = {"n": 0}
+
+    def _predict(features: np.ndarray) -> np.ndarray:
+        call_count["n"] += 1
+        # Alternate between two very different "drifts" per call, so the
+        # two interleaved folds (even/odd sample index) see systematically
+        # different biases and cannot validate each other.
+        drift = (-80.0, 190.0) if call_count["n"] % 2 == 0 else (60.0, -30.0)
+        return np.asarray([features[0] + drift[0], features[1] + drift[1]])
+
+    base_model = SimpleNamespace(comparison_results=[], predict=_predict, is_fitted=True)
+    pipeline = _FakePipeline(base_model)
+    dialog = CalibrationDialog(_FakeTracker(pipeline), _monitor())  # type: ignore[arg-type]
+    dialog._model = base_model
+    samples = []
+    for index in range(7):
+        target = CalibrationTarget(300.0 + index * 180.0, 500.0, f"late-{index}")
+        for _ in range(6):
+            samples.append(
+                GeometryValidationSample(
+                    target=target,
+                    features=np.asarray([target.x, target.y]),
+                    gaze_origin=np.zeros(3),
+                    gaze_direction=np.asarray([0.0, 0.0, -1.0]),
+                    confidence=1.0,
+                    distance_mm=600.0,
+                )
+            )
+    dialog.validation = SimpleNamespace(observations=[], geometry_samples=samples)
+
+    accepted = dialog._apply_late_session_recenter(_metrics(200.0, 260.0))
+
+    assert not accepted
+    assert pipeline.model is base_model
+    dialog.reject()
+    app.processEvents()
+
+
+def test_global_bias_refinement_cross_validates_before_applying() -> None:
+    """_apply_global_bias_refinement shares _cross_validated_screen_bias
+    with _apply_late_session_recenter; this just confirms the wiring at
+    this call site (baseline sourced from self._validation_metrics, not a
+    parameter) applies a repeatable offset that survives the held-out split.
+    """
+    app = QApplication.instance() or QApplication([])
+
+    def _predict(features: np.ndarray) -> np.ndarray:
+        return np.asarray([features[0] - 40.0, features[1] + 25.0])
+
+    base_model = SimpleNamespace(comparison_results=[], predict=_predict, is_fitted=True)
+    pipeline = _FakePipeline(base_model)
+    dialog = CalibrationDialog(_FakeTracker(pipeline), _monitor())  # type: ignore[arg-type]
+    dialog._model = base_model
+    dialog._validation_metrics = _metrics(200.0, 260.0)
+    samples = []
+    for index in range(7):
+        target = CalibrationTarget(300.0 + index * 180.0, 500.0, f"bias-{index}")
+        for _ in range(6):
+            samples.append(
+                GeometryValidationSample(
+                    target=target,
+                    features=np.asarray([target.x, target.y]),
+                    gaze_origin=np.zeros(3),
+                    gaze_direction=np.asarray([0.0, 0.0, -1.0]),
+                    confidence=1.0,
+                    distance_mm=600.0,
+                )
+            )
+    dialog.validation = SimpleNamespace(observations=[], geometry_samples=samples)
+
+    dialog._apply_global_bias_refinement()
+
+    assert pipeline.model is dialog._model
+    assert np.asarray(dialog._model.offset_px) == pytest.approx([40.0, -25.0])
     dialog.reject()
     app.processEvents()
 

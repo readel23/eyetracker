@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from typing import Final
 
 import cv2
+import numpy as np
+from numpy.typing import NDArray
 from typing_extensions import Self
 
 from eyetracker.camera.frame import CameraFrame
@@ -22,6 +24,12 @@ class CameraDevice:
     fps: float
     available: bool = True
     backend: str = ""
+    # None: locking was not attempted (config.lock_exposure is False).
+    # True/False: attempted, and CameraManager verified by reading the
+    # property back rather than trusting cv2's own set() return value,
+    # which reports success even on drivers that silently ignore the
+    # request (see CameraConfig.lock_exposure).
+    exposure_locked: bool | None = None
 
 
 class CameraManager:
@@ -142,6 +150,71 @@ class CameraManager:
     def active_device(self) -> CameraDevice | None:
         return self._active_device
 
+    @staticmethod
+    def _lock_exposure(
+        capture: cv2.VideoCapture, backend: int
+    ) -> tuple[bool, NDArray[np.uint8] | None]:
+        """Let auto-exposure/white-balance converge once, then freeze them.
+
+        Continuous AE/AWB hunting is a live, previously unaddressed source
+        of gaze noise: RAW gaze error was measured to be temporally
+        correlated over ~250-300ms (docs/RESEARCH_LOG.md, Finding 9),
+        matching typical AGC/AE convergence timescales, and no code
+        anywhere in this project locked any camera control before this.
+
+        Returns `(locked, last_frame)`. `locked` reflects the property
+        readback after the request, not cv2's own `set()` return value,
+        which reports success even on drivers that silently ignore the
+        request -- `CAP_PROP_AUTO_EXPOSURE` specifically is known to be
+        unreliable through OpenCV's MSMF backend on Windows (this project's
+        primary backend). Even the readback cannot fully distinguish "the
+        driver is now genuinely manual" from "the property is unsupported
+        and always reads back its manual-shaped default" on every driver;
+        the definitive check is re-measuring the noise correlation this was
+        built to remove, not this flag alone. `last_frame` is the final
+        settled frame, a better seed for the first CameraFrame than the
+        possibly-still-adjusting frame used earlier only to confirm the
+        backend has a real signal.
+        """
+        last_frame = None
+        # ~0.6-0.7s at 30fps: comfortable margin over the measured
+        # ~250-300ms AGC/AE convergence window.
+        for _ in range(20):
+            ok, frame = capture.read()
+            if ok and frame is not None:
+                last_frame = frame
+
+        # DirectShow's OpenCV binding uses the fractional V4L2-style
+        # convention (0.25 manual / 0.75 auto); Media Foundation uses a
+        # plain 0/1 flag. Write the convention matching whichever backend
+        # actually won, not both -- the wrong one on the right backend has
+        # been reported to sometimes toggle the opposite state rather than
+        # being a harmless no-op.
+        manual_exposure_value = 0.25 if backend == cv2.CAP_DSHOW else 0.0
+        capture.set(cv2.CAP_PROP_AUTO_EXPOSURE, manual_exposure_value)
+        capture.set(cv2.CAP_PROP_AUTO_WB, 0)
+        # Hold explicitly at the just-converged reading: some drivers drop
+        # to a fixed default exposure/WB the instant auto is disabled
+        # instead of freezing at the current value.
+        current_exposure = capture.get(cv2.CAP_PROP_EXPOSURE)
+        current_wb = capture.get(cv2.CAP_PROP_WB_TEMPERATURE)
+        if current_exposure:
+            capture.set(cv2.CAP_PROP_EXPOSURE, current_exposure)
+        if current_wb:
+            capture.set(cv2.CAP_PROP_WB_TEMPERATURE, current_wb)
+
+        # On MSMF this readback is weaker than on DSHOW: MSMF's manual
+        # value is 0.0, indistinguishable from a driver that does not
+        # support the property at all and always reads back a bare
+        # default. DSHOW's manual value (0.25) has no such collision. A
+        # driver that reports "locked" here on MSMF but still visibly
+        # hunts brightness is a real possible outcome of this ambiguity,
+        # not a bug in this check -- the only fully conclusive test is
+        # re-measuring RAW gaze noise's temporal correlation live.
+        reported = capture.get(cv2.CAP_PROP_AUTO_EXPOSURE)
+        locked = abs(reported - manual_exposure_value) < 0.05
+        return locked, last_frame
+
     def start(self) -> None:
         if self.is_running:
             return
@@ -210,6 +283,13 @@ class CameraManager:
                 "Start the virtual-camera source (for example Camo Studio), then retry."
             )
 
+        exposure_locked = None
+        if self.config.lock_exposure:
+            exposure_locked, settled_image = self._lock_exposure(capture, backend)
+            if settled_image is not None:
+                image = settled_image
+                captured = time.perf_counter()
+
         actual_height, actual_width = image.shape[:2]
         actual_fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
         self._active_device = CameraDevice(
@@ -219,6 +299,7 @@ class CameraManager:
             actual_height,
             actual_fps,
             backend=selected_backend,
+            exposure_locked=exposure_locked,
         )
         with self._frame_lock:
             self._latest_frame = CameraFrame(
