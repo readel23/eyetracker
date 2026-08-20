@@ -2390,3 +2390,106 @@ ignoring the request).
 3. Continue the agreed plan: sensor resolution/lighting (Stage 1.2-1.3),
    then the pose-leakage work (Stage 2) once noise-floor changes are
    measured, not assumed.
+
+
+---
+
+## Entry: Stage 2 (personalized rigid-subset face shape) implemented and rejected -- overfits toward near-frontal views, hurts extreme-yaw accuracy
+
+### Approach
+
+Motivation: head_pose.py's live solvePnP assumes canonical proportions for
+the rigid nose/forehead/temple/cheek subset. If this user's actual
+proportions differ, the mismatch could bias the fitted rotation in a way
+that correlates with viewing angle -- a candidate mechanism for the
+yaw-dominant pose-leakage already established this week.
+
+Learning from the rejected intrinsics bundle-adjustment experiment (adding
+even one extra region parameter there overfit badly on 36 observations):
+used a much richer dataset (a whole session's recorded landmarks --
+training + pose-benchmark + validation + foundation + raw confirmation,
+typically 1600+ frames, not just the ~36-frame intrinsics capture) and kept
+only 2 candidate free shape parameters (width_scale, depth_scale for the
+rigid subset), with per-frame pose solved directly via cv2.solvePnP for any
+candidate scale pair (profile/nested optimization) rather than as explicit
+joint optimization variables -- keeping the actual free-parameter count at
+2, not 2+6N. Added `eyetracker/calibration/face_shape_refinement.py` and
+`scripts/compare_face_shape_refinement.py`, with synthetic ground-truth
+recovery tests first (5 tests, all pass cleanly and fast).
+
+### Real-data comparison found two problems, in sequence
+
+**depth_scale is not reliably identifiable from this data.** Across 20 real
+sessions: width_scale ranged 0.962-1.017 (~5.5% spread, tight and
+plausible); depth_scale ranged 0.804-1.114 (~28% spread) -- the same
+scale/distance degeneracy already documented for focal length (a uniform
+scale error is absorbed into each view's own fitted translation.z) applies
+to a Z-axis-only shape parameter too, without genuine deliberate near/far
+diversity in the fitting data, which a session's combined training/pose/
+validation frames mostly do not provide (unlike the dedicated intrinsics
+capture, which now requires >=60mm of it). Added `fit_depth=False` to hold
+depth_scale at 1.0 and fit width alone, which stayed tight (0.968-1.016).
+
+**width_scale alone still fails on absolute error, once measured correctly.**
+The first validation metric tried -- correlation between reprojection error
+and |yaw| -- worsened (got more positive) after fitting width_scale in
+essentially every one of the 20 sessions. Before treating this as
+conclusive, re-derived why: correlation is scale-invariant, so if width_scale
+removes a large *flat*, pose-independent bias while a smaller, genuinely
+pose-dependent residual (plausibly the already-documented temple/cheek
+"sliding silhouette point" effect, which no rigid-body scale parameter can
+fix since the true physical point being tracked changes with viewing angle)
+is left untouched, that residual becomes a larger *fraction* of the shrunk
+total error, which can raise the correlation coefficient without the
+absolute pose-dependent bias having grown at all -- a real risk of this
+particular metric, not just this data.
+
+Checked absolute error by yaw bin directly instead, on the newest session
+(1658 frames, only 12 with |yaw|>20deg):
+
+```
+                |yaw|<5deg    |yaw|>20deg   ratio
+canonical         1.40px        1.08px      0.77
+width-fit         0.52px        1.56px      3.02
+```
+
+Not a correlation artifact: width-fitting makes the *absolute* extreme-yaw
+error worse (1.08 -> 1.56px) while dramatically improving near-frontal error
+(1.40 -> 0.52px). With only 12 of 1658 frames at |yaw|>20deg, the
+least-squares fit is overwhelmingly dominated by the near-frontal majority
+and optimizes for it at the sparse extreme-angle minority's expense -- the
+opposite of what this was built to help, since pose leakage specifically
+matters at larger rotations. Ordinary overfitting-toward-the-majority-class,
+not a subtle bug.
+
+### Decision: reject in its current form
+
+Per the same physical-consistency-over-fit-quality discipline used for the
+intrinsics bundle adjustment: **not integrating this into head_pose.py.**
+Kept the module and comparison script (mirroring
+intrinsics_bundle_adjustment.py's fate) as a validated tool, not because
+it is ready to use, but so a properly-reweighted variant (e.g. balancing
+the fit across yaw bins, or fitting only from pose-benchmark's dedicated
+"left"/"right" steps specifically) could be tried without rebuilding the
+harness -- though with only ~12 extreme-yaw frames available per session,
+it is not clear there is enough data to constrain that even with
+reweighting, and this has not been attempted.
+
+### Verification
+
+361 tests pass (5 new: two-ground-truth synthetic recovery, canonical case
+does not invent a spurious correction, width-only mode, too-few-frames
+rejection).
+
+### Next
+
+1. The yaw-dominant pose-leakage mechanism remains unexplained. This entry
+   rules out one candidate cause (rigid-subset shape mismatch, at least via
+   a simple isotropic width/depth correction) -- it does not identify the
+   real one.
+2. If pursued further, the fit would need either far more extreme-yaw data
+   per session than pose-benchmark currently captures, or an explicitly
+   yaw-balanced fitting objective -- neither attempted yet.
+3. Everything else from the accuracy plan (Stage 0 leak fix, Stage 1.1
+   exposure lock -- both still awaiting fuller live confirmation) stands
+   independently of this entry's negative result.
