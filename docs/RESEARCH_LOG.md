@@ -3320,3 +3320,187 @@ Left untouched to avoid unrelated reformatting churn.
    holdouts change model-selection/acceptance decisions as intended, and
    that `exposure_locked` now appears in the saved bundle's context.
 2. Everything else from today's earlier entries stands unchanged.
+
+## 2026-08-21 (continued 2) — root-caused the lateral-translation error: the appearance model over-responds to head translation by ~14% in its own normalized frame, doubled to ~28% by the normalization geometry
+
+### Trigger
+
+User reported accuracy is poor even with a still head, with a rightward
+skew, and asked for accurate fully-automatic 3D geometry (camera position
+and tilt) instead of manual mount entry. The newest session
+(`calibration-20260821-134657-238418.npz`) reported
+`translation_right_error_px = 320` against `translation_left_error_px =
+101` -- a 3x left/right asymmetry under pure lateral head TRANSLATION,
+which is governed almost entirely by 3D geometry rather than by the
+appearance model, so it looked like a geometry defect.
+
+### First hypothesis: the automatic camera tilt is confounded with head position -- TESTED AND DISPROVEN
+
+`_screen_facing_head_rotation` (`camera_extrinsics.py:185`) infers the
+camera->monitor rotation by inverting the solvePnP head rotation captured
+while the user is asked to face the panel squarely. The newest session's
+estimated camera pitch (16.4 deg) matched the geometric angle from the
+camera to the user's eye (16.5 deg) to within 0.1 deg, which looked like
+a textbook confound: "camera tilt" being a restatement of where the user
+sat.
+
+Checked properly across 37 sessions. **The hypothesis is wrong.** In
+CAMERA coordinates the head sits only ~2.4 deg off the optical axis, not
+16 deg. If the camera were untilted with the user 226mm below it at
+763mm, the face would project ~494px below image centre -- entirely out
+of a 720-tall frame. The face is in frame and near centre, so the camera
+genuinely IS tilted down ~15-16 deg, and the estimate is real. Recording
+this explicitly because the coincidence was convincing and would have led
+to "fixing" a correct component.
+
+One real issue did surface: for a physically fixed camera the estimate
+ranges **11.3-18.1 deg across sessions** (~1.5 deg std in the recent
+stable block). At ~776mm, 1 deg of camera pitch error moves the screen
+intersection by roughly 58px, so this instability alone is worth tens of
+pixels session to session.
+
+### The actual defect: systematic lateral-parallax over-compensation, 14/14 sessions
+
+With correct geometry, translating the head sideways while fixating a
+fixed target must leave the computed gaze point stationary: the eye's
+lateral motion and the gaze ray's compensating rotation cancel. Measured
+the residual slope (px of drift per mm of head X) on the RAW ray only, so
+no learned screen model can mask it:
+
+```
+RAW parallax slope: median -1.19 px/mm, 14/14 sessions NEGATIVE
+```
+
+Negative means the predicted point moves OPPOSITE to the head --
+over-compensation. At ~40mm of real head motion that is ~48px, and the
+worst session reaches -3.06 px/mm.
+
+**Ruled out the obvious confound:** people rarely translate purely, and the
+RAW yaw leakage is large (~16-19 px/deg), so a coupled yaw component could
+have masqueraded as a translation error. Multiple regression of RAW
+error_x on head X *and* head yaw leaves the head-X coefficient unchanged
+(median -1.19 -> -1.47, still 12/14 negative). It is a genuine,
+independent effect.
+
+**Ruled out geometry as the cause:** swept each geometry parameter to find
+what zeroes the slope. `camera_origin_scale` and `camera_offset_y` cannot
+reach zero anywhere in a physically sensible range; `camera_offset_z`
+only zeroes it at a median of **-120mm**, i.e. the camera behind the
+screen plane, which is not physical; `camera_pitch` crossed zero in only
+1 of 14 sessions. No plausible geometry change explains it, and fitting
+geometry to absorb it would be exactly the error-masking this project's
+rules prohibit.
+
+### Root cause, isolated and quantified
+
+Separated "geometry places the eye wrong" from "the model reports the
+wrong direction" by comparing, per frame, the geometry-REQUIRED gaze yaw
+(from the geometry-placed eye origin to the known fixed target) against
+the model's ACTUAL reported yaw, both in monitor coordinates, each
+regressed against head X:
+
+```
+d(required)/d(headX)  median -0.0793 deg/mm
+d(actual)/d(headX)    median -0.1017 deg/mm
+ratio actual/required        +1.26   (14/14 sessions > 1.00)
+```
+
+**The neural gaze direction over-rotates by ~26-28% relative to what the
+geometry requires.** This is an appearance-model property, not a geometry
+error.
+
+Decomposed further. ETH-XGaze normalization builds its frame with
+z-axis pointing at the face centre (`compute_normalizing_rotation`,
+`gaze/geometry.py:55`), so that frame itself rotates as the head
+translates -- at `deg(1/750mm) = 0.0764 deg/mm`, pure geometry, no model
+involved. Since camera-frame yaw = normalized-frame yaw + normalizing-frame
+yaw, the model's own error is:
+
+```
+normalized-frame yaw change required: -0.1557 deg/mm
+normalized-frame yaw change actual  : -0.1781 deg/mm
+over-response in the NORMALIZED frame: 14.4%
+amplification through normalization : 1.96x
+over-response in the CAMERA frame   : 28.2%
+```
+
+So a modest **~14% over-sensitivity in the model's own output frame is
+almost exactly doubled** by the normalization geometry, because the
+normalizing frame and the gaze rotate in opposite senses and their effects
+add. That amplification is why a small model imperfection produces a
+large, clearly visible screen error.
+
+### Why the existing correction does not fix it, and a correction to today's earlier conclusion
+
+`HeadPoseCompensatedCalibrationModel` already carries
+`face_center_x/y_normalized` as state features, and
+`PoseConsistentRayCorrector` uses them too, so the machinery to correct a
+translation-dependent error exists. Tested whether it actually works, by
+fitting on the pose-benchmark's training pass and measuring the parallax
+slope on the independent held-out pass (the same split the production gate
+uses):
+
+```
+baseline |slope|: median 0.63 px/mm
+refit    |slope|: median 0.71 px/mm
+improved 5   worsened 8   unchanged 1
+```
+
+It does not reliably transfer. **This also corrects an error in an earlier
+entry today**: I previously refit rejected pose-compensation candidates and
+evaluated them on the session's own VALIDATION set, concluding the gate's
+conservatism was justified. That test was measuring the wrong thing -- the
+validation set is captured at a neutral head pose and cannot see
+translation robustness at all. Re-tested here on the correct metric, the
+conclusion happens to survive (the gate is still not the problem), but the
+earlier evidence for it was not valid.
+
+The deeper reason a single corrector struggles: `PersonalGazeRayCorrector`
+fits a linear map on (pitch, yaw) and, per Finding 7, correctly needs gain
+**>1** there to undo the appearance model's angular compression. The
+translation response needs gain **<1**. One scalar map on gaze angle alone
+cannot do both -- they are different degrees of freedom, and only a
+corrector that conditions on the normalizing-frame rotation (equivalently,
+face position) can separate them.
+
+### Direct consequence for the requested automatic 3D geometry
+
+This is the load-bearing finding for the user's actual request. The
+automatic free-XYZ camera-position candidate is fitted from gaze
+parallax, and gaze parallax is exactly the signal now shown to carry a
+systematic ~28% over-response. That is a plausible, quantified explanation
+for why the free-XYZ candidate disagreed with the measured mount by 20.1mm
+in this session (and 32.1mm in the previous one) and keeps being rejected.
+
+**Switching to fully automatic camera geometry today would very likely make
+accuracy worse, not better**, because the fit would silently absorb the
+model's translation error into a wrong camera position. The user's own
+suggested ingredients -- known monitor size, known iris diameter, reliable
+distance -- are the right ones precisely because they are pure image
+measurements, independent of the gaze model's output; but the current
+automatic XYZ path does not rest on those alone.
+
+Correct order of work: fix (or explicitly model) the translation
+over-response first, then automatic geometry becomes trustworthy.
+
+### Verification
+
+All read-only analysis over real recorded sessions (37 for the orientation
+check, 14 with usable lateral-translation data). No production code
+changed in this entry. Every negative result above is reported as such.
+
+### Next
+
+1. Design a corrector that conditions on the normalizing-frame rotation
+   (or face position) so the gaze-angle gain and the head-translation gain
+   are separate parameters rather than one conflated linear map. The
+   ~14% normalized-frame over-response is consistent across 14/14
+   sessions, which makes a population-level prior defensible here (it is a
+   property of one fixed model, like lens distortion, not of the user) --
+   unlike the per-user quantities that failed this test earlier.
+2. Camera-orientation stability: 11.3-18.1 deg across sessions for a fixed
+   mount. Since the camera does not move between sessions, persisting and
+   averaging the estimate is legitimate, but needs a change-detection guard
+   so a genuinely moved camera is not averaged into a stale value.
+3. Only after (1): revisit fully-automatic camera XYZ, anchored on iris
+   scale and monitor geometry rather than on gaze parallax.
