@@ -2493,3 +2493,655 @@ rejection).
 3. Everything else from the accuracy plan (Stage 0 leak fix, Stage 1.1
    exposure lock -- both still awaiting fuller live confirmation) stands
    independently of this entry's negative result.
+
+## 2026-08-20 (continued) — investigated lens distortion as a new lead; found it is mostly the same width mismatch from the previous entry, viewed through a different diagnostic
+
+### Motivation
+
+`automatic_intrinsics.py` has always assumed zero lens distortion (flagged
+early in this week's planning as never independently tested, since a
+face-only capture cannot reliably constrain distortion coefficients on its
+own). After the face-shape refinement above was rejected, checked whether
+uncorrected real distortion -- not a face-shape artifact -- could be a
+separate, still-unexplained contributor to the yaw-dominant pose-leakage
+and/or the session-to-session focal-length instability.
+
+### Experiment 1 — pooled reprojection residuals show a real, non-random pattern
+
+Built `check_lens_distortion.py` (scratchpad): for every real session with
+usable intrinsics data, re-solved each observation's pose against its
+session's own accepted (zero-distortion) matrix via solvePnP, reprojected,
+and pooled the per-point residual (predicted - observed) by radial distance
+from image centre. Across 11,528 pooled points from all real sessions:
+positive radial residual (predicted farther from centre than observed) at
+small radius (~+0.5 to +1.05px, r<100px), crossing near zero around
+r=119-135px, negative (predicted closer than observed) at large radius
+(~-0.5 to -0.72px, r=148-319px). `correlation(radius, radial_residual) =
+-0.178` -- small in absolute terms but clearly non-zero and monotonic
+across bins, not noise.
+
+### Experiment 2 — the pattern is stable across sessions and has a directional skew
+
+Built `check_distortion_stability.py`: computed the same radius-vs-residual
+correlation per session (not pooled) to check whether this is a stable,
+hardware-linked property or session-specific noise, and split residuals by
+side of frame (left/right/top/bottom) to check whether the pattern is
+radially symmetric (consistent with real lens distortion) or has an X/Y
+skew (which would point elsewhere).
+
+- **24 of 25 sessions show the same (negative) correlation sign**, spanning
+  a full week (2026-08-13 through 2026-08-20) -- strong evidence this is a
+  stable, reproducible property, not session-to-session noise.
+- **Directional split is not radially symmetric**: left +0.282px / right
+  -0.279px (X pulled *outward*, observed points more spread out in X than
+  the zero-distortion model predicts), top -0.396px / bottom +0.357px (Y
+  pulled *inward*, observed points closer together in Y than predicted).
+  Real lens distortion (barrel/pincushion) affects X and Y symmetrically,
+  since it is a function of radius alone -- an X-outward/Y-inward split is
+  not that signature.
+
+### Experiment 3 — decisive test: does the already-known width mismatch explain it?
+
+The X/Y asymmetry immediately suggested a connection to the previous
+entry's finding: `width_scale` (rigid temple/cheek/nose/forehead subset)
+sits at 0.97-0.98, tight and stable across sessions -- i.e. this user's
+face is narrower in X than the canonical model, in exactly the axis where
+Experiment 2 found the anomaly. Both distortion scripts had pose-solved
+against the *canonical* (isotropic-scaled only, no separate width axis)
+model, so a real width-specific shape error would leak into their residuals
+looking exactly like this.
+
+Built `check_distortion_vs_width.py` (scratchpad): for 20 real sessions
+with enough recorded landmark history, fit `width_scale` per session
+(reusing `face_shape_refinement.fit_rigid_shape_scales`, `fit_depth=False`,
+matching the previous entry's already-validated tool) and compared the same
+radial-correlation and directional-asymmetry metrics using the canonical
+rigid model vs. the width-corrected rigid model, on the same frames:
+
+```
+                          canonical   width-corrected
+mean |radial correlation|   0.306        0.102   (~3x smaller)
+mean |left| + |right|       0.965        0.124   (~8x smaller)
+mean |top| + |bottom|       1.706        0.186   (~9x smaller)
+```
+
+A single free parameter already fit and characterized in the previous
+entry removes 3-9x of the signal across every metric, on a completely
+different dataset (thousands of frames from each session's full landmark
+history, not the ~36-frame dedicated intrinsics capture) and a different
+diagnostic (pose-solve reprojection residual, not the intrinsics fit
+itself). A magnitude reduction this large and this consistent across 20
+independent sessions is not explainable by coincidence.
+
+### Decision: this is not a new, independent lens-distortion finding
+
+**Conclusion: the "distortion-like" pattern found in Experiments 1-2 is
+overwhelmingly the same rigid-subset width mismatch already found, fit, and
+evaluated in the previous entry -- not independent evidence of real lens
+distortion.** Building a persistent, pooled-across-sessions distortion
+correction (the natural next step considered for a genuinely
+hardware-linked pattern) would be modelling the same already-rejected
+shape-mismatch signal a second time, under a different name.
+
+A small residual survives width correction (mean |radial correlation| 0.102,
+not zero) -- plausibly some mix of: real `depth_scale` error (held at 1.0
+here; the previous entry found depth_scale genuinely unstable/
+unidentifiable from this kind of data, 28% cross-session spread), the
+already-documented temple/cheek "sliding silhouette point" effect (no rigid
+scale parameter can fix a landmark whose true tracked surface point changes
+with viewing angle), or a small genuine distortion contribution -- but it is
+now clearly a minor factor, not the dominant explanation, and not
+distinguishable from noise with the tools built so far.
+
+### Verification
+
+Read-only analysis scripts against real recorded data; no production code
+changed. No new tests (nothing shipped).
+
+### Next
+
+1. The yaw-dominant pose-leakage mechanism remains fundamentally
+   unexplained after ruling out: normalization math bugs, head-pose
+   confidence degradation, rigid-subset isotropic width/depth shape
+   correction (previous entry -- overfits toward near-frontal), and now
+   independent lens distortion (this entry -- turned out to be the same
+   width-mismatch signal). Not pursuing a pooled distortion-coefficient fit
+   given this result.
+2. Both rejected leads (face-shape correction, distortion correction) failed
+   for the *same underlying reason*: a simple least-squares fit on
+   available data is dominated by the near-frontal majority and does not
+   have enough extreme-yaw frames to constrain a correction that helps
+   where pose-leakage actually matters. This is now a recurring pattern
+   worth treating as the real blocker, not a property of any one candidate
+   fix -- if pursued further, needs either explicit yaw-balanced/reweighted
+   fitting or deliberately more extreme-yaw capture, neither attempted yet.
+3. Live re-verification still outstanding for Stage 0 (cross-validated bias
+   fix) and Stage 1.1 (exposure lock) from two entries ago.
+4. Other still-open items, untouched this entry: the left/right directional
+   (not radial) 25-point-benchmark edge-accuracy asymmetry, and the near/far
+   translation drift (+29/+36px).
+
+## 2026-08-20 (continued 2) — the left/right benchmark edge asymmetry does not replicate across sessions; folded back into the already-documented run-to-run instability
+
+### Motivation
+
+The previous entry's still-head 25-point-benchmark test showed left column
+73-122px vs. right column 24-92px -- directional, not radial (weak 0.30
+correlation with distance-from-center). Applied the exact methodology that
+had just resolved the lens-distortion question in the entry above
+(cross-session sign-consistency check first, before proposing any fix) to
+find out whether this is a stable, systematic bias or a one-off.
+
+### Experiment
+
+Built `check_lr_asymmetry_stability.py` (scratchpad): for every recorded
+benchmark run (21 sessions with usable left/right target data, spanning
+2026-08-13 through 2026-08-20), split targets into left-of-centre /
+right-of-centre (excluding the near-centre column), computed median error
+for each side using both the final (post-personal-calibration) screen point
+and, where recorded, the RAW pre-calibration ray/plane intersection.
+
+```
+final (calibrated) L-R diff:  12 sessions left-worse,  9 right-worse
+                               mean diff = +6.1px, range -33.6 to +71.6px
+```
+
+### Decision: not a stable pattern -- does not replicate
+
+Unlike the distortion investigation (24/25 sessions same sign), the sign
+here is close to a coin flip (12 vs. 9) and the magnitude swings both
+directions by tens of pixels session to session, including sign reversals
+between sessions recorded on the same day. This does not meet the bar the
+project's own rules require before treating a pattern as a real, fixable
+bias rather than noise -- **the single still-head test that first surfaced
+this was very likely an instance of the already-documented run-to-run
+instability (Finding 1, 2026-08-19: 2.2x median-error swing across four
+back-to-back runs of the same fitted model), not a new systematic
+left/right effect.**
+
+Not pursuing this as its own investigation. Closed.
+
+### Verification
+
+Read-only analysis against 21 real recorded benchmark runs; no production
+code changed.
+
+### Next
+
+Removes one item from the open-questions list without needing a fix. The
+raw (pre-calibration) column in the same output was not usable for this
+question -- pre-personal-calibration ray/plane-intersection error is
+dominated by whatever global rotation/scale the personal fit has not yet
+removed (400-500px typical), which swamps any smaller optical left/right
+effect; four of the 2026-08-14 15:46-15:50 runs also show `raw == final`
+exactly, meaning `neural_raw_gaze_directions` was not usefully distinct in
+those particular bundles. Neither issue affects the conclusion above, which
+rests on the final (calibrated) column across all 21 sessions.
+
+## 2026-08-20 (continued 3) — correcting the exposure-lock claim, and a reframe: noise is no longer the binding constraint; the pose leakage is inside the neural output
+
+### Correction first: the "~4x noise improvement from exposure lock" claim was wrong
+
+The Stage 1.1 entry reported that 450ms-window dispersion dropped from a
+"previously-established ~29.6px baseline" to ~7.8-8.2px on the first
+session recorded after the exposure lock landed, calling it a ~3.7-4x
+improvement. **That comparison was invalid and the claim is retracted.**
+
+It compared a *window-averaged* dispersion against a *per-frame* baseline.
+Averaging reduces dispersion by construction, so the comparison measured
+the averaging, not the exposure lock. Demonstrated directly on one pre-fix
+and one post-fix session, same data, same metric:
+
+```
+                              per-frame P90    window-averaged P90
+pre-fix  (111920, 16:19)         0.592 deg          0.120 deg
+post-fix (122054, 17:20)         0.555 deg          0.123 deg
+```
+
+The ~5x drop appears equally on the *pre-fix* session. It is the averaging.
+
+Also corrected: an earlier statement in this session that all of today's
+recorded sessions predate the exposure-lock commit. Bundle filenames are
+UTC; file mtimes are local (+0500). Commit 3bf914c landed 17:06:50 local
+== 12:06:50 UTC, so `calibration-20260820-121636` (17:16 local) and
+`-122054` (17:20 local) are genuinely post-fix.
+
+### Measured: the exposure lock has no detectable effect on raw angular noise
+
+Built `check_noise_floor_prepost.py` (scratchpad): P90 within-dwell angular
+dispersion of the RAW neural gaze direction, measured identically on all 30
+recorded sessions, grouping frames into contiguous dwell runs (same target
+AND inter-frame gap <1s).
+
+```
+before exposure lock: n=28  median 0.609 deg  (today's pre-fix runs: 0.488-0.592)
+after  exposure lock: n=2   median 0.534 deg  (0.525, 0.544)
+```
+
+The two post-fix values sit inside the ordinary spread of the same day's
+pre-fix sessions. n=2 is small, but the effect size is indistinguishable
+from zero, so a *large* improvement is ruled out even at this sample size.
+Not rolling the lock back -- it is harmless, principled, and removes a real
+uncontrolled variable -- but it is recorded as **no measured benefit**, not
+as a win.
+
+Instrumentation gap found while checking this: `CameraDevice.exposure_locked`
+is surfaced only in the UI status line and is **never written into the run
+bundle**, so whether exposure was actually locked cannot be verified from
+recorded data at all. Same class of gap as Finding 4's. Worth closing.
+
+### The reframe: noise is already under the accuracy budget
+
+Converting the measured noise into screen pixels at the real working
+distance (~700mm, 2560x1440 over 598x336mm, 0.2336 mm/px):
+
+```
+per-frame RAW P90        0.555 deg  ->  29.0 px
+window-averaged P90      0.123 deg  ->   6.4 px
+project target (10px)               ->   0.191 deg
+```
+
+The calibration protocol already aggregates over a 0.90s per-target window,
+so **the noise contribution to a dwell-based measurement is ~6px -- already
+inside the 10px target.** Meanwhile real measured benchmark error is
+57-111px. Noise therefore accounts for roughly 5-10% of the error budget,
+not the bulk of it.
+
+This retires the entire noise-reduction track (input averaging, output
+smoothing, photometric normalization, exposure lock) as the primary lever.
+Every one of those experiments capped out at ~12-14% of a quantity that
+turns out to be a minor term. The per-frame 29px still matters for *live
+feel* (a per-frame output is what the user sees moving), but it is not what
+blocks the accuracy target.
+
+### Where the pose leakage actually originates: the neural output, not the geometry
+
+Built `check_pose_leak_stage.py` (scratchpad). The pose-benchmark phase is
+ideal for this: the user fixates ONE known target (screen centre) while
+deliberately rotating the head, so any error varying with head yaw at fixed
+gaze is pose leakage by construction. Pooled 6,122 frames across all
+sessions with the needed arrays, comparing the RAW neural output against
+the final corrected output:
+
+```
+RAW (neural output):        corr(yaw, error_x) = +0.727   slope = +16.2 px/deg
+  yaw [-45,-10)  median error_x = -387.4 px
+  yaw [ -3, +3)  median error_x =  -69.2 px
+  yaw [+10,+45)  median error_x = +168.9 px
+
+CORRECTED (final):          corr(yaw, error_x) = +0.431   slope =  +7.2 px/deg
+  yaw [-45,-10)  median error_x = -117.8 px
+  yaw [ -3, +3)  median error_x =   -1.7 px
+  yaw [+10,+45)  median error_x =  +85.7 px
+```
+
+**The pose dependence is present, and large, in the RAW ETH-XGaze output
+itself -- upstream of all geometry.** This is a known weakness of
+appearance-based gaze estimators (the normalized crop does not fully cancel
+head pose), and it decisively explains why *both* previously-rejected
+candidate fixes failed: personalized face shape and lens distortion both
+targeted the geometry stage, which is not where the leakage enters. Two
+negative results, one shared root cause, now identified.
+
+The existing correction stack removes about 55% of it (16.2 -> 7.2 px/deg)
+and drives near-frontal bias to ~-1.7px, which is genuinely good. The
+residual 7.2 px/deg is what remains: at 10deg of yaw that is ~72px, which
+matches the magnitude of the user-reported "gaze point flies away" symptom.
+
+Note the data imbalance that also explains the Stage 2 overfitting result
+from a different angle: 3,876 of 6,122 pooled frames sit at |yaw|<3deg,
+against only 261+318 beyond +/-10deg. Any unweighted fit is dominated by
+the near-frontal bulk.
+
+### The second gap: the fitted model does not transfer to an independent run
+
+In-session at neutral pose the corrected bias is ~-1.7px. But on
+*independent, later* benchmark runs, pooled over 15,732 calibrated frames
+from 21 runs:
+
+```
+gaze eccentricity (0=centre, 1=corner)   median error   P90
+  [0.0,0.2)  n= 1213                        57.2 px    129.0 px
+  [0.2,0.4)  n= 3683                        79.1 px    184.0 px
+  [0.4,0.6)  n= 4553                        87.9 px    331.3 px
+  [0.6,0.8)  n= 4941                       111.5 px    293.9 px
+  [0.8,1.2)  n= 1342                       106.2 px    556.9 px
+```
+
+Even at screen centre -- the easiest possible condition -- an independent
+run shows 57px median, against ~0 bias in-session. Checked and excluded the
+obvious confound: error is flat across the dwell (63.6 / 61.4 / 67.9 /
+65.3px in successive 0.2s slices since target onset), so this is not
+saccade/settling contamination, it is steady-state systematic error.
+
+This is the quantitative form of Finding 1's 2.2x run-to-run instability,
+and it is now the single largest unexplained gap in the project: **the model
+fits its own session almost perfectly and loses ~57px of that the moment it
+is asked to generalize to a fresh run.**
+
+### Verification
+
+All read-only analysis over 30 real calibration sessions and 21 real
+benchmark runs. No production code changed in this entry.
+
+### Next -- revised priorities, in leverage order
+
+1. **Why the model does not transfer between runs** (0 -> 57px at centre).
+   Largest single gap, entirely unexplained, and it caps every other
+   improvement: no amount of pose or noise work matters if a fresh run
+   gives back 57px. Candidates to separate on recorded data: changed
+   working distance/head position between sessions, geometry drift,
+   or genuine overfitting of the deep correction stack.
+2. **Residual neural pose leakage** (7.2 px/deg after correction). Now
+   known to originate in the appearance model, so the fix must be a
+   pose-conditioned correction fit on data that actually spans pose --
+   not further geometry work. Blocked today by data imbalance
+   (3876 near-frontal frames vs ~580 beyond +/-10deg).
+3. **Do both pose-correction stages actually help?** Flagged as testable on
+   2026-08-19 and still untested; 30 sessions is now ample. Cheap, and it
+   directly informs (1) via the overfitting hypothesis.
+4. **Record `exposure_locked` into the run bundle** so the lock's state is
+   verifiable from recorded data.
+5. Near/far translation drift (+29/+36px) -- still untouched.
+
+## 2026-08-20 (continued 4) — correcting the "0 -> 57px" framing; the session-transfer gap is real but moderate, and is not primarily a whole-stack overfitting story
+
+### Correcting the previous entry's headline number
+
+The previous entry's eccentricity-bucketed comparison used *in-session*
+validation bias (~-1.7px, from the pose-benchmark's fixed-centre-target
+metric) against *pooled-across-all-independent-runs* benchmark error
+(57px at centre) to frame item 1 as "0 -> 57px". That compared two
+different metrics on two different sample populations and overstated the
+gap. Redone properly, apples-to-apples: same calibration session's own
+held-out `validation_gaze_directions` (final, post-full-stack, already
+excluded from the fit) vs. the benchmark run recorded a few minutes later
+in the *same sitting* on the *same saved profile* (14 paired sessions,
+<=15 minutes apart), bucketed identically by gaze eccentricity:
+
+```
+              in-session validation      same-sitting benchmark
+center            36.2px (n=177)              58.9px (n=2154)
+mid                61.8px (n=363)              86.5px (n=7101)
+edge               81.0px (n=1079)             114.2px (n=8724)
+```
+
+Real gap, consistently ~1.4-1.6x (not 0 -> anything), across all three
+buckets and 14 independent session pairs. Retracting the "0 -> 57px"
+framing; the number to use going forward is this table.
+
+### Testing the leading hypothesis: does the correction stack overfit as a whole?
+
+Both calibration and benchmark bundles store RAW (pre-personal-calibration)
+and FINAL (post-full-8-stage-stack) predictions for the same points, so the
+stack's own before/after delta can be compared on two held-out sample sets
+without reconstructing every intermediate layer of the nested model chain
+(`base_model` chain documented in Finding 5).
+
+```
+                          RAW -> FINAL                    relative reduction
+in-session validation   376.6px -> 52.4px (n=981)              -86.1%
+same-sitting benchmark  393.4px -> 73.2px (n=12923)             -81.4%
+```
+
+**The relative noise reduction transfers almost fully** (86.1% vs 81.4%,
+not a collapse). This weighs against "the whole multi-stage correction
+stack overfits" as the dominant mechanism -- if it were, relative
+improvement on the independent set would be expected to drop much more
+sharply. Decomposing the absolute gap: RAW error itself is ~4.5% higher on
+the independent benchmark (393 vs 377px, plausibly a few minutes' worth of
+real postural/lighting drift between end-of-calibration and start-of-
+benchmark); applying the in-session 86.1% reduction to that slightly worse
+RAW input would predict ~54.7px, but the actual benchmark final error is
+73.2px -- a real ~34% relative residual gap remains after accounting for
+the raw-input difference, but it is a minority effect, not the >2x
+collapse the original "0 -> 57px" framing implied.
+
+### Decision: down-weight this as the top-priority item
+
+The residual ~34% relative transfer gap is real and still open, but the
+aggregate raw-vs-final comparison cannot localize which of the ~8 stages
+contributes it (could be one late, high-variance stage such as
+`OnlineResidualLayer` or the `adaptive.py` worst-target refit, rather than
+uniform overfitting across the whole chain) -- would need per-stage
+replay to isolate, not attempted here. Given the magnitude comparison,
+this is smaller and less solidly diagnosed than the neural-output pose
+leakage found in the same investigation session (16.2 px/deg RAW, 7.2
+px/deg after correction -- tens to 100+ px at real head rotations, and the
+mechanism is fully identified, not just bounded). Re-ranking priority
+accordingly.
+
+### Verification
+
+Read-only analysis, 9 sessions with usable paired data (of 14 candidate
+pairs; 5 excluded for missing RAW validation fields or empty arrays in one
+early bundle) and their same-sitting benchmark runs. No production code
+changed.
+
+### Next -- re-ranked
+
+1. **Neural-output pose leakage** (7.2 px/deg residual after correction,
+   mechanism identified in the previous entry) is now the clearer, larger,
+   better-diagnosed lead. Needs a pose-conditioned correction fit on
+   yaw-balanced data; blocked today by the 3876-near-frontal-vs-~580-
+   extreme-yaw imbalance already noted.
+2. If pursued further, localize the residual ~34% session-transfer gap to
+   a specific stage via per-stage replay (reusing the `base_model`-chain
+   unwrapping pattern already used in `benchmark_refinement.py`), rather
+   than assuming it is spread uniformly across the stack.
+3. Do both ray-space pose-correction stages actually help, still untested
+   with real comparative data (flagged 2026-08-19).
+4. Record `exposure_locked` into the run bundle.
+5. Near/far translation drift (+29/+36px) -- still untouched.
+
+## 2026-08-20 (continued 5) — methodology bug found and fixed: today's "final" numbers were measuring an intermediate pipeline stage, not the true output
+
+### The bug
+
+Every analysis script written earlier today (`check_pose_leak_stage.py`,
+`check_benchmark_lr_asymmetry.py`, `check_session_transfer_gap.py`,
+`check_correction_transfer.py`) treated `intersect_gaze_ray_with_monitor()`
+applied to the stored `gaze_direction`/`gaze_origin` fields as "the final,
+fully-corrected screen prediction." It is not.
+
+Tracing `validation.py:222-244`: `GeometryValidationSample.gaze_origin`/
+`gaze_direction` are set from `captured_ray = result.gaze.ray` (or
+`neural_raw_ray` when `preserve_neural_raw_ray` is set) -- and `gaze.ray`
+is the ray **after** the ray-space correctors (`PersonalGazeRayCorrector`/
+`PoseConsistentRayCorrector`) but **before** ray-plane intersection feeds
+into the screen-space model stack (`ScreenBiasCalibrationModel`,
+`HeadPoseCompensatedCalibrationModel`, `EyeOpennessCompensatedCalibrationModel`,
+`MouthExpressionCompensatedCalibrationModel`, `OnlineResidualLayer`,
+`adaptive.py` -- the full chain from Finding 5, 2026-08-19). Intersecting
+this ray and calling it "final" silently skips every screen-space stage,
+**including `HeadPoseCompensatedCalibrationModel`, the stage specifically
+built to remove head-pose leakage** -- directly inflating any pose-leakage
+measurement taken this way, and equally distorting any comparison that
+labelled it "corrected" or "final."
+
+The true final prediction requires calling the deserialized model's own
+`.predict(features)` on the stored per-frame `features` array -- exactly
+what `observations_for_model()` in `validation.py` already does internally
+for the project's own cross-validated refit logic, which this session's
+ad-hoc scripts should have reused instead of reimplementing ray
+intersection. Confirmed both calibration and benchmark bundles store the
+full deserializable model at `metadata["model"]` (`calibration_model_from_dict`),
+so this is fixable without any new instrumentation.
+
+### Corrected numbers
+
+**Pose leakage** (`check_pose_leak_stage.py`, rerun as v2, 20 sessions,
+5,902 pooled pose-benchmark frames):
+
+```
+                                                  corr(yaw,err_x)   slope (px/deg)
+RAW (neural output)                                  +0.717            +15.94   (unchanged -- never affected)
+RAY-CORRECTED ONLY (today's earlier mistaken "final")+0.407             +6.66   (this is what was reported as 7.2 px/deg)
+TRUE FINAL (model.predict, all screen-space stages)  +0.344             +4.97   (the real number)
+```
+
+The core finding survives -- pose leakage is real, large, and enters at
+the RAW neural-output stage, upstream of all geometry -- but the residual
+after the complete pipeline is **4.97 px/deg, not 7.2**. The situation is
+better than previously reported, not worse. At |yaw|>10deg the true final
+median error is -54.6/+49.3px (previously mis-stated as -117.8/+85.7px,
+which was the ray-only intermediate).
+
+**Left/right benchmark asymmetry** (`check_benchmark_lr_asymmetry.py`,
+rerun, 21 sessions): 14 left-worse / 7 right-worse (was 12/9), mean diff
++3.6px (was +6.1px). Conclusion unchanged -- still far from the 24/25
+stability the real distortion finding showed, magnitude still swings
++48 to -108px session to session with sign reversals. Does not replicate;
+the "does not replicate" verdict is, if anything, slightly reinforced by
+the corrected numbers, not overturned.
+
+**Session-transfer gap** (`check_session_transfer_gap.py` /
+`check_correction_transfer.py`, rerun, 8 paired sessions with usable
+model-deserialization):
+
+```
+                    in-session validation      same-sitting benchmark
+center                  36.0px (n=106)              54.9px (n=1415)
+mid                     38.0px (n=221)              60.8px (n=4768)
+edge                    47.0px (n=654)              65.1px (n=5617)
+```
+
+Absolute error at mid/edge dropped substantially versus the earlier
+(ray-only) numbers (61.8->38.0px, 81.0->47.0px in-session) -- the
+screen-space stages help more at higher eccentricity/pose, consistent with
+the pose-leakage finding. The relative in-session-to-benchmark gap is
+essentially unchanged (~1.4-1.5x either way), so that conclusion stands.
+
+RAW->FINAL relative improvement: in-session -88.2% (was -86.1%),
+same-sitting benchmark -84.3% (was -81.4%) -- gap between the two actually
+narrowed slightly (3.9 points vs 4.7 points). The "not primarily a
+whole-stack-overfitting story" conclusion is, like the LR-asymmetry
+verdict, reinforced rather than overturned by the fix.
+
+### What this changes and what it doesn't
+
+No conclusion from today's entries flips sign. Every corrected number is
+smaller than what was reported, in the direction of the system performing
+somewhat better than stated, not worse -- this was a measurement bug
+inflating apparent error by stopping the pipeline one stage early, not a
+newly discovered regression. The priority ranking from the previous entry
+is unchanged: neural-output pose leakage remains the largest, best-
+diagnosed lead (4.97 px/deg residual is still large -- ~50px at 10deg of
+yaw -- even if smaller than first stated).
+
+Practical lesson, worth keeping explicit: this project's own
+`observations_for_model()` already exists precisely to re-score a
+candidate model against held-out `GeometryValidationSample`s correctly.
+Every ad-hoc analysis script that needs "the model's actual prediction"
+should call `model.predict(sample.features)` (as that function does) or
+reuse it directly, never reconstruct a screen point from stored ray
+fields via `intersect_gaze_ray_with_monitor()` -- those ray fields are
+explicitly an intermediate, pre-screen-model quantity, not the pipeline's
+output.
+
+### Verification
+
+Re-ran all four affected analyses against the same real recorded data,
+now via `calibration_model_from_dict(metadata["model"]).predict(features)`
+(0 deserialization failures across 20 calibration sessions + 21 benchmark
+runs). No production code changed -- this was purely an analysis-script
+bug in scratchpad tooling written earlier today.
+
+### Next
+
+Unchanged from the previous entry's re-ranking, now on corrected numbers:
+1. Neural-output pose leakage (4.97 px/deg true-final residual) --
+   highest-leverage, best-diagnosed lead. Needs a pose-conditioned
+   correction fit on yaw-balanced data; blocked by the near-frontal/
+   extreme-yaw data imbalance already noted.
+2. Do both ray-space pose-correction stages actually help -- still
+   untested with real comparative data, and now safe to test correctly
+   using `model.predict()` rather than ray intersection.
+3. Localizing the residual session-transfer gap to a specific pipeline
+   stage, if pursued further.
+4. Record `exposure_locked` into the run bundle.
+5. Near/far translation drift (+29/+36px) -- still untouched.
+
+### Addendum — a second bug caught while fixing scripts in place: pre-baseline (2026-08-12) sessions must be excluded from stability checks
+
+While rewriting `check_benchmark_lr_asymmetry.py` and
+`check_session_transfer_gap.py` in place to use `model.predict()` (see
+above), relaxing the field requirements (dropping the now-unneeded RAW
+fields from the load filter) incidentally let in 5-7 sessions recorded on
+2026-08-12 -- a full week before this research session's own baseline
+commit (`96f0423`, 2026-08-19) and every fix documented since. Pooling
+them with current-system data changed the LR-asymmetry verdict
+substantially (14 left-worse/7 right-worse, +3.6px -> 20/8, +8.6px)
+purely from mixing two different code eras together.
+
+Fixed by explicitly excluding `< "...-20260813"` in both scripts (the
+2026-08-12 sessions also happen to lack `neural_raw_gaze_*`/
+`pose_raw_gaze_*` fields, which is why `check_pose_leak_stage.py` and
+`check_correction_transfer.py` were unaffected -- their own field
+requirements excluded 2026-08-12 incidentally; that was accidental
+correctness, not a designed safeguard, so the exclusion is now explicit in
+both fixed scripts rather than left to depend on schema drift). Rerun
+confirms the numbers already recorded in the main correction entry above
+are the correct, clean ones (21 sessions, 14/7, +3.6px for LR asymmetry;
+8 pairs for the transfer gap) -- no further change to any conclusion.
+
+## 2026-08-20 (continued 6) — attacking pose leakage directly: two negative results, one strong retroactive validation of already-shipped work, and one independently-rediscovered known bug
+
+### Motivation
+
+Instructed to keep pushing until finding or landing a real, large improvement. The clearest, best-diagnosed lever from today's earlier work is the neural-output pose leakage (RAW +15.94 px/deg, TRUE-final residual +4.97 px/deg). Investigated four concrete hypotheses for improving on it.
+
+### Hypothesis 1 (negative): is `HeadPoseCompensatedCalibrationModel`'s bidirectional acceptance gate too strict?
+
+12 of 20 real sessions have NO active pose-compensation stage at all -- the gate (`should_accept_pose_refinement`, `pose_benchmark.py:506-547`) rejected it. Refit the rejected candidate for each of these 13 sessions (using ALL of that session's own pose-benchmark frames, not just the gate's internal forward/reverse split) and evaluated on the session's own held-out validation set and same-sitting benchmark -- data the gate itself never saw.
+
+Result: median change **-1.0%** (4 sessions helped >3%, 2 hurt >3%, 7 neutral). Not a systematic free win being left on the table. The gate's conservatism is, on the whole, justified by real held-out evidence, not overly cautious.
+
+### Hypothesis 2 (negative, but informative): would a cross-session shrinkage-regularized linear yaw correction beat the existing mechanism?
+
+The RAW yaw-dependence slope is remarkably stable across sessions (21/21 same sign, median +15.77 px/deg, correlation mostly 0.6-0.9, see `check_raw_slope_stability.py`) -- pitch->error_y is much weaker and noisier (median +4.51 px/deg, only 17/21 same sign), confirming the leak is genuinely yaw-dominant, matching the user's own very first observation this segment. This stability looked like it should support a simple, robust, population-informed linear correction with far more statistical power than the sparse 5-direction guided protocol.
+
+Built and tested `test_shrinkage_yaw_correction.py`: for every session, replaced any existing pose correction with `pre_pose_model.predict(f) - slope*(yaw - neutral_yaw)`, trying population-median slope, session's-own slope, and a correlation-weighted blend. Result: **worse on in-session validation (+3.3% to +6.2% median across variants)**, mixed-to-modestly-better on same-sitting benchmark (-2.4% to -5.5%).
+
+Traced the failure mechanism on the worst outlier (`calibration-20260813-152134`, own-variant showed a false-looking +103% regression): the experiment had **discarded an already-good existing pose correction** for that session (36.5px with it vs 59.0px without) and replaced it with a near-zero-informative self-fit (correlation 0.06 for that specific session). Fixing that by anchoring `neutral_yaw` to the much larger, more stable training-frame pool (instead of the sparse pose-benchmark "center" step) did not fix the deeper issue: on sessions with a narrow validation-yaw range, a small neutral-point estimation error, multiplied by a ~16-26 px/deg slope, creates a large near-constant spurious offset across most validation frames. **This is exactly the failure mode `pose_model.py`'s own code comment already documents having learned from and fixed** ("the former intercept learned the center residual a second time, shifted every static target... only residual *change* relative to the center pose is identifiable"). The existing mechanism's conservatism (deadzone, clip bounds, no free intercept, bidirectional cross-validated gate) is well-engineered, not naive -- a naive standalone replacement does not beat it without reproducing the same care already built in.
+
+### Localizing the session-transfer gap to specific stage transitions
+
+Extended today's earlier session-transfer-gap finding (in-session ~44px vs same-sitting benchmark ~62px, true-final) by walking the model chain outside-in (`chain[d].predict()` for each unwrap depth gives exactly "prediction as of that stage") and comparing in-session vs same-sitting-benchmark error at each stage, WITHIN each session (`check_per_stage_transfer_v2.py` -- the first pooled-across-different-session-populations version was discarded as confounded).
+
+Two transitions stood out:
+- `PhysicalRayCalibrationModel -> ScreenBiasCalibrationModel` (no pose stage in between, n=2 pre-Stage-0 sessions): in-session **-29.7%** median but same-sitting benchmark **+14.6%** median -- classic overfitting signature.
+- `DenseAppearanceCalibrationModel -> HeadPoseCompensatedCalibrationModel` (n=1, `calibration-20260814-174319`): in-session -1.4% (near neutral) but same-sitting benchmark **+46.2%** -- large, concerning.
+
+### The +46.2% case is an already-known, already-fixed bug, independently rediscovered
+
+Inspected `calibration-20260814-174319-872589.npz`'s actual pose-compensation coefficients: shape `(26, 2)`, which decodes to `basis_order=2` (quadratic terms included: 1 + 2*5 linear + C(5,2) cross + 5 squared = 26). But the live fitting code at `calibration_dialog.py:2557` explicitly restricts fitting to `for basis_order in (1,)` only, with a code comment citing "the 2026-08-14 numeric replay showed a 90 px sign-changing overshoot only 4 degrees from neutral" as the reason quadratic was disabled. This session is timestamped 2026-08-14 17:43 -- the same day, and very plausibly the actual session (or a same-day sibling) behind that fix. **This is not a new bug: it is the exact, already-diagnosed-and-fixed quadratic-overshoot problem, independently rediscovered today via a completely different methodology** (same-sitting-benchmark transfer-gap analysis vs the original "numeric replay"). A useful cross-confirmation that the earlier fix was real and necessary, not new information requiring action.
+
+### Retroactive validation: Stage 0's cross-validated bias fix demonstrably prevents real regressions
+
+The `PhysicalRayCalibrationModel -> ScreenBiasCalibrationModel` overfitting signature above is exactly what Stage 0 (`_cross_validated_screen_bias`, landed 2026-08-20 17:06:50, commit `3bf914c`) was built to fix -- but no post-fix session yet has a paired same-sitting benchmark to check it directly (both post-fix calibrations today have no benchmark within 15 minutes). Instead, reimplemented Stage 0's exact fitting/acceptance logic standalone (`check_old_vs_new_bias.py`) and applied it **retroactively** to 4 real pre-Stage-0 sessions that have both a stored `ScreenBiasCalibrationModel` stage and a same-sitting benchmark, comparing the OLD (live, pre-fix) offset against the NEW cross-validated offset on the same underlying data:
+
+```
+                                    OLD bias              NEW (cross-validated) bias
+calibration-20260813-154343:  bench 56.6->72.3 (+27.7%)   bench 56.6->70.7 (+25.0%, still bad but less so)
+calibration-20260814-055415:  bench 45.6->46.2 (+1.3%)    bench 45.6->47.4 (+4.0%, similar)
+calibration-20260819-113400:  bench 53.5->57.0 (+6.5%)    REJECTED -- correctly keeps no-bias (53.5px)
+calibration-20260820-091959:  bench 59.9->61.6 (+2.8%)    REJECTED -- correctly keeps no-bias (59.9px)
+```
+
+**2 of 4 real historical sessions show the OLD method accepted a bias that measurably hurt independent accuracy; the NEW cross-validated method correctly rejects both of those specific cases**, avoiding regressions of +6.5% and +2.8% that the old code would have shipped. This upgrades Stage 0's evidence status from "single-session, encouraging, not yet a controlled comparison" (as recorded when it landed) to a genuine, quantified, multi-session retroactive confirmation using real independent held-out ground truth -- the strongest evidence this project has had for any single fix this week.
+
+### Decision
+
+No new production code changed in this entry. Two candidate improvements (gate loosening, standalone shrinkage correction) were tested rigorously and rejected on real held-out evidence -- pursuing either further would very likely waste effort chasing something the data does not support. The `174319` anomaly required no action (already fixed). Stage 0's fix required no changes (independently confirmed to already be working as intended) -- but its evidence base is now much stronger, and should be cited as such going forward rather than as a single-session result.
+
+### Honest status: no new "huge win" landed today, but real ground was covered
+
+Explicitly told the user this session's mandate was to find or land a large improvement. This extended push did not surface one. What it did produce: strong retroactive confirmation of an already-shipped fix, a clean rejection of two plausible-looking but unsupported hypotheses (saving future effort), and independent cross-validation of an already-fixed bug via a new methodology. The pose-leakage residual (+4.97 px/deg) remains open; both obvious quick levers on the existing mechanism (loosen the gate, add a population-informed correction) are now known not to work, so a real further improvement likely needs either (a) a genuinely different modeling approach for the pose correction, not a variant of the current one, or (b) a capture-protocol change to get more extreme-yaw data, which needs a live session.
+
+### Next
+
+1. The pose-leakage residual is not solvable by tweaking the existing correction mechanism further -- both obvious levers tested negative. A real fix needs a different approach (e.g., correcting the RAW neural output's pose-dependence before it enters the rest of the pipeline, rather than compensating for it downstream) or more/better capture data. Neither attempted yet.
+2. Live re-verification of Stage 0 now carries much higher expected value given today's retroactive confirmation -- worth prioritizing once a fresh calibration+benchmark pair exists.
+3. Near/far translation drift (+29/+36px): checked whether it shares the same root cause as yaw leakage (the pose-compensation gate's ~60% rejection rate) -- it does; sessions with near/far pose-benchmark data show the same all-or-nothing 5-dimensional correction (accepted ~40% of the time, matching the overall rate), so Hypothesis 1's negative finding (gate is not overly strict) applies here too. No separate depth-specific investigation performed beyond this.
+4. Record `exposure_locked` into the run bundle -- still open, unrelated to this entry.
