@@ -3636,3 +3636,155 @@ calibration + benchmark to confirm. Rollback is a single config value.
 3. Automatic camera geometry remains blocked on this: the free-XYZ fit
    consumes gaze parallax, and only once this correction is confirmed live
    does that signal become clean enough to trust for geometry.
+
+## 2026-08-21 (continued 4) — offline follow-up: full-pipeline validation of the translation fix, a smaller Y-axis analog, a new Z-axis (depth) defect, and camera-orientation instability characterized
+
+User could not run a fresh live calibration; continued checking everything
+possible on already-recorded data.
+
+### Full-pipeline retest of the face-angle correction: positive, modest
+
+Everything shipped in the previous entry tested the RAW ray directly. This
+retest fits an actual calibration model on top: a standalone 2nd-order
+polynomial (raw ray/monitor intersection -> target), fit once on
+uncorrected training rays and once on training rays with the shipped
+correction (`gain=-0.30`) applied, evaluated on each session's own
+held-out validation set and, where available, the same-sitting independent
+benchmark. (Not the production `CalibrationModel` classes -- those consume
+a 540-feature vector, and correctly threading one corrected feature slot
+through that pipeline without introducing an unrelated bug was judged
+higher-risk than a standalone fit that tests the same physical claim.)
+
+```
+validation (18 sessions, mostly near-neutral pose): 45.2 -> 45.6px (+0.8%), 12/18 improved
+same-sitting benchmark (5 sessions, real pose variety): 75.7 -> 74.1px (-2.0%), 4/5 improved
+```
+
+Matches the safety argument from the previous entry: static/near-neutral
+accuracy is unaffected, independent data with real head motion improves
+modestly. The benchmark improvement is smaller than the 68% raw-slope
+reduction would suggest, plausibly because (a) this simplified polynomial
+model doesn't include the pose-compensation layer that the real pipeline
+has, which can absorb/compete with some of the same signal, and (b) only 5
+sessions have a matched benchmark to test on. Directionally consistent,
+not yet a large, independently proven win -- live verification remains the
+real test.
+
+### Origin-based beta is a validated proxy for face-center beta
+
+Benchmark bundles don't store raw head-pose rotation/translation vectors,
+only the gaze ray's own origin (which is eye_center, per
+`ethxgaze.py`'s `ray=GazeRay(origin=eye_center, ...)`). Checked whether
+`atan2(origin_x, origin_z)` can substitute for the exact
+face-center-based beta used in the shipped fix, using the pose-benchmark
+data where both are available: slope ratio (proxy/true) 0.984-0.999
+across 14 sessions, absolute offset -0.03+/-0.03 deg. Close enough to use
+uniformly across training/validation/benchmark data for any future offline
+work that needs beta but only has the ray's origin.
+
+### Y axis (vertical translation): a real but much smaller analog
+
+Same shift-up/shift-down protocol, same methodology as the X-axis
+finding:
+
+```
+RAW screen-y slope: median +0.361 px/mm, 12/14 positive
+```
+
+Real and consistent, but ~3.3x smaller than the X-axis slope was before
+its fix (1.19 px/mm) and opposite in sign convention (point moves *with*
+the head, not against it). This matches the pattern established at the
+very start of this investigation (the user's own first observation this
+week: "движениях головы по x y и поворотам головы верх вниз точка вообще
+почти не двигается... а вот повороты влево вправо еще есть небольшое
+отклонение") and the whole week's recurring finding that pitch/vertical
+effects are consistently weaker and noisier than yaw/horizontal ones. Not
+pursued further today -- smaller magnitude, and rushing a same-day second
+axis correction without the same verification rigor (a synthetic physics
+test already caught two of my own mechanism errors on the X axis) is a
+worse trade than doing it properly next.
+
+### Z axis (depth, near/far): a new, well-evidenced, previously-unexplained defect
+
+```
+RAW |screen error| slope vs depth: median 1.236 px/mm, 14/14 sessions same magnitude order (0.34-1.93)
+```
+
+This is a real, consistent, substantial finding -- **and it directly
+explains the "near/far translation drift (+29/+36px)" item that has sat
+open and uninvestigated since a much earlier entry.** At the ~25-30mm
+typical near/far excursion in a real capture, 1.236 px/mm predicts
+~31-37px of drift, matching that old measurement closely.
+
+Mechanism not yet isolated. Depth translation is geometrically different
+from lateral translation: it changes distance, not primarily angle, so
+the X-axis "beta invariance" argument does not directly transfer. Tried
+one candidate mechanism -- a mismatch between `GazeConfig.
+normalized_distance_mm` (600mm, the distance the perspective-normalization
+warp assumes) and the real working distance (~700-800mm in every recorded
+session) -- by comparing pooled RAW error at "near" vs "far" vs "center"
+steps. The pooled comparison was too confounded by each session's own
+baseline bias to be conclusive (this is exactly the reason the X-axis
+finding used a per-session slope regression rather than pooled absolute
+error, and that discipline should apply here too rather than
+over-reading a quick pooled check). Flagging the distance-mismatch
+hypothesis as a specific, testable next step rather than concluding
+anything about it yet.
+
+### Camera-orientation instability: characterized, no drift, averaging is a legitimate mitigation
+
+Follow-up on the entry-before-last's flag (11.3-18.1 deg across sessions
+for a physically fixed camera). Restricted to the 18 sessions using the
+same real extrinsics source (`measured-mount+automatic-screen-facing-
+orientation[-approximate-optics]`, confidence 0.52-0.72, 607-703
+observations each) to avoid mixing in sessions where a different/fallback
+method ran:
+
+```
+pitch: median 15.44 deg, std 1.38 deg, range [11.31, 18.07]
+```
+
+Checked whether the deviation correlates with confidence, residual, or
+observation count -- weak on all three (|r| < 0.35), so this doesn't look
+like a data-quality-gated effect. Checked for a monotonic trend across
+session dates -- none visible; the values scatter around a stable centre
+with one outlier (11.31 deg on 2026-08-20 09:19, not distinguished by any
+of the checked covariates). This pattern (bounded, non-drifting scatter
+around a stable value) is consistent with genuine per-session measurement
+noise in `_screen_facing_head_rotation` around a real, stable physical
+tilt -- not a symptom of the camera actually moving.
+
+Because the camera does not move between sessions, persisting a robust
+average of this estimate (rather than trusting each fresh session's own
+noisy value) is legitimate here, unlike the per-user quantities (face
+shape, yaw-leakage slope) that failed this same argument earlier in the
+week. At ~58px per degree of pitch error at typical working distance, the
+1.38 deg session-to-session std is a real, sizeable contributor to overall
+run-to-run instability (Finding 1, 2026-08-19) on its own. Not implemented
+today -- this is a genuine architectural addition (persistent cross-session
+state, plus a change-detection guard so a camera that really did move
+is not blended into a stale average) rather than a parameter tweak, and
+deserves its own design pass rather than a same-session addition.
+
+### Verification
+
+All read-only analysis; no production code changed in this entry (the
+face-angle-correction fix itself was already shipped in the previous
+entry). New diagnostic scripts added: `check_beta_proxy_accuracy.py`,
+`check_full_pipeline_retest.py`, `check_yz_axis_defect.py`.
+
+### Next, re-ranked
+
+1. **Live verification of the shipped X-axis fix** remains the highest-value
+   next step once a calibration is possible -- everything above is
+   offline evidence, consistently positive but not a substitute for it.
+2. **Z-axis (depth) defect**: isolate the mechanism properly (test the
+   normalized_distance_mm mismatch hypothesis with a per-session slope
+   regression, matching the X-axis discipline, not a pooled comparison)
+   before proposing a fix. Comparable in measured magnitude to what the
+   X-axis fix just addressed.
+3. Y-axis analog: smaller, lower priority, same-family fix once the
+   Z-axis work establishes a repeatable process for this class of defect.
+4. Camera-orientation cross-session averaging: a real, quantified,
+   1.38-degree-std opportunity, but needs its own design (persistence
+   location, change-detection guard) rather than a quick patch.

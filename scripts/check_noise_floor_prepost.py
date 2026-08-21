@@ -15,7 +15,6 @@ fitted correction and therefore comparable across sessions with different
 calibration outcomes.
 """
 
-import json
 import sys
 from pathlib import Path
 

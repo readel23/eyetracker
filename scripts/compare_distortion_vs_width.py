@@ -32,7 +32,6 @@ import cv2
 import numpy as np
 
 from eyetracker.calibration.face_shape_refinement import (
-    _RIGID_MODEL_MM,
     _RIGID_POSITIONS,
     _scaled_rigid_model,
     fit_rigid_shape_scales,

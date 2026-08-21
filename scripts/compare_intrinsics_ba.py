@@ -16,7 +16,6 @@ Reads only already-recorded calibration bundles; makes no live camera calls.
 
 from __future__ import annotations
 
-import json
 import math
 import sys
 from pathlib import Path

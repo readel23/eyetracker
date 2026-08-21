@@ -22,8 +22,8 @@ sys.path.insert(0, r"C:\Users\readel\PROGRAMMING\claude\eyetracker")
 import cv2
 import numpy as np
 
-from eyetracker.calibration.model import calibration_model_from_dict
 from eyetracker.calibration.features import FEATURE_NAMES
+from eyetracker.calibration.model import calibration_model_from_dict
 from eyetracker.calibration.pose_model import HeadPoseCompensatedCalibrationModel
 
 _HEAD_YAW = FEATURE_NAMES.index("head_yaw")
