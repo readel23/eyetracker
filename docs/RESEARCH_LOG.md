@@ -3504,3 +3504,135 @@ changed in this entry. Every negative result above is reported as such.
    so a genuinely moved camera is not averaged into a stale value.
 3. Only after (1): revisit fully-automatic camera XYZ, anchored on iris
    scale and monitor geometry rather than on gaze parallax.
+
+## 2026-08-21 (continued 3) — shipped a fix for the translation defect, after the intended mechanism turned out to be wrong twice
+
+### Correcting the previous entry's mechanism
+
+The previous entry attributed the lateral-translation error to the CNN
+over-responding by ~14% in its own normalized frame, "amplified 1.96x" by
+the normalizing frame rotating the opposite way, and proposed a
+population-level gain on the normalized-frame response. **Both the
+mechanism and the proposed fix were wrong**, and the data said so:
+
+1. Fitting a normalized-frame gain (`scripts/fit_normalized_gain.py`)
+   produced per-session gains ranging 1.04-4.67 with large residuals, and
+   wildly different values per step type (translation 1.005, rotation
+   3.749). A single gain does not describe the defect. The rotation-step
+   value is just the already-known yaw leakage restated. That regression
+   also suffers attenuation bias from a noisy regressor, which the earlier
+   `d/d(headX)` measurement avoided -- so the earlier *magnitude* stands,
+   but the *gain framing* does not.
+
+2. Writing a synthetic test of the proposed mechanism exposed a sign error
+   in the underlying algebra: the claim rested on `gamma = alpha - beta`,
+   i.e. that the normalized-frame yaw should swing hard under translation.
+   Direct computation shows it barely moves. The correct relation is
+   `d(gamma)/d(x) = 1/D_camera - 1/D_target` -- a *difference* of two
+   nearly-equal reciprocals, not a sum -- which is near zero, not the
+   -0.16 deg/mm the earlier entry assumed.
+
+### The real mechanism, measured directly
+
+Measured normalized-frame yaw response to head X on real recorded sessions
+(14 sessions, lateral-translation steps only):
+
+```
+required by geometry: -0.00008 deg/mm   (i.e. invariant, as normalization intends)
+actually produced   : -0.01892 deg/mm
+beta (frame) rate   : +0.07932 deg/mm   (pure geometry, deg(1/distance))
+```
+
+**Normalization very nearly achieves what it is for**: geometry requires
+the network's normalized-frame gaze to be *invariant* to pure head
+translation. The checkpoint instead swings -0.019 deg/mm. That is not an
+over-scaled real signal -- there is no real signal to scale -- it is
+sensitivity the network should not have. Expressing a "gain" against a
+near-zero denominator is meaningless, which is exactly why the gain fit
+above misbehaved.
+
+That residual passes into camera-space yaw, where it accounts for the
+previously measured ~26% over-response and the -1.19 px/mm screen drift.
+As a fraction of the required camera-frame response (-0.0793 deg/mm), it
+is -0.019/-0.0793 = 24% -- consistent with the independently measured 1.26
+ratio.
+
+### The fix
+
+`beta`, the camera->face-centre angle, advances at exactly `deg(1/distance)`
+per mm of lateral travel (measured +0.079 deg/mm) and is computed from head
+pose alone, never from the network. A spurious response linear in head
+displacement is therefore equivalently linear in beta, so subtracting a
+multiple of beta from camera-frame gaze yaw cancels it exactly.
+
+Added `GazeConfig.face_angle_correction_gain` (default -0.30) and
+`ETHXGazeEstimator._correct_face_angle_response`. Swept the constant on
+real data (`scripts/test_face_angle_correction.py`):
+
+```
+gain      median |parallax slope|    sessions improved
+ 0.00 (off)        1.189 px/mm              --
+-0.30              0.385 px/mm            11/14      <- shipped
+```
+
+**-68% residual drift.** The empirically optimal 0.30 sits close to the
+0.24 predicted from the measured response ratio, which is a useful
+independent check that the two measurements agree.
+
+Why a shared constant rather than a per-session fit: this is a property of
+one fixed checkpoint, not of a user -- the same argument that justified
+treating lens distortion as persistent, and the opposite of the
+per-user quantities (face shape, yaw slope) that failed cross-session
+transfer earlier this week.
+
+### Safety: the risk this creates, checked rather than assumed
+
+The correction acts whenever beta moves, so if beta wandered while the head
+was still it would inject noise into the tracker's normal operating
+condition. Measured (`scripts/check_face_angle_static_safety.py`):
+
+```
+beta spread, head static: 0.12 deg (median)
+beta spread, pose motion: 1.48 deg (median)   -> 12.7x
+```
+
+With a static head the correction reduces to a near-constant angular
+offset, which the personal screen calibration absorbs entirely; the
+residual it can inject is ~2.0 px (1 sigma), against the ~48 px of drift it
+removes at 40mm of ordinary head motion.
+
+### `raw_ray` preserved deliberately
+
+The estimator now sets `raw_ray`/`raw_vector_3d` to the *uncorrected*
+network output. Without that, the first downstream corrector's
+`raw_ray=gaze.raw_ray or gaze.ray` would have captured the corrected ray
+and silently redefined "RAW" in every saved bundle -- the same trap the
+2026-08-19 pre-smoothing entry refused to walk into. Recordings and every
+diagnostic in `scripts/` therefore keep measuring the untouched model.
+
+### Verification
+
+368 tests pass (7 new), `ruff check`/`format` clean. The new tests cover
+the identity case at beta=0, the off switch, the exact `gain * beta`
+relation, pitch/norm preservation, non-physical face depths, the geometric
+invariance premise the whole design rests on, and an end-to-end physics
+test that injects the real defect and requires the correction to remove
+>90% of the resulting screen drift. That last test also pins the shipped
+sign: cancellation requires the gain to equal the spurious coefficient.
+
+**Not yet live-validated.** Every number above comes from replaying
+recorded rays offline; the correction changes what the network's output
+feeds into, so its effect on a full fitted pipeline needs a fresh
+calibration + benchmark to confirm. Rollback is a single config value.
+
+### Next
+
+1. Live: fresh calibration + 25-point benchmark. Expect improved
+   translation robustness (`translation_left/right_error_px`) with static
+   accuracy unchanged; if static accuracy degrades, set
+   `face_angle_correction_gain = 0.0`.
+2. The pitch axis was left uncorrected -- the same measurement found it
+   neither consistent in sign nor comparable in size across sessions.
+3. Automatic camera geometry remains blocked on this: the free-XYZ fit
+   consumes gaze parallax, and only once this correction is confirmed live
+   does that signal become clean enough to trust for geometry.

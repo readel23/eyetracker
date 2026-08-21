@@ -330,7 +330,8 @@ class ETHXGazeEstimator(GazeEstimator):
         )
         pitch_rad, yaw_rad, embedding = self.infer_normalized_angles(normalized_face)
         normalized_vector = gaze_angles_to_vector(pitch_rad, yaw_rad)
-        camera_vector = denormalize_gaze_vector(normalized_vector, normalizing_rotation)
+        neural_vector = denormalize_gaze_vector(normalized_vector, normalizing_rotation)
+        camera_vector = self._correct_face_angle_response(neural_vector, face_center)
         pitch_camera, yaw_camera = gaze_vector_to_angles(camera_vector)
         max_model_angle = max(abs(pitch_rad), abs(yaw_rad))
         angular_confidence = float(
@@ -343,6 +344,13 @@ class ETHXGazeEstimator(GazeEstimator):
             vector_3d=camera_vector,
             confidence=confidence,
             ray=GazeRay(origin=eye_center, direction=normalize_vector(camera_vector)),
+            # Keep the untouched network output addressable so recordings and
+            # diagnostics keep measuring the model itself. Without this the
+            # first downstream corrector would capture the already-corrected
+            # ray as `raw_ray` and silently redefine what "RAW" means in every
+            # saved bundle.
+            raw_ray=GazeRay(origin=eye_center, direction=normalize_vector(neural_vector)),
+            raw_vector_3d=neural_vector,
             inference_ms=(time.perf_counter() - started) * 1000.0,
             backend=(
                 f"eth-xgaze/resnet18/{self._ort_backend_name}"
@@ -353,6 +361,55 @@ class ETHXGazeEstimator(GazeEstimator):
             appearance_embedding=embedding,
             left_eye_input_confidence=(left_eye.confidence if left_eye is not None else 0.0),
             right_eye_input_confidence=(right_eye.confidence if right_eye is not None else 0.0),
+        )
+
+    def _correct_face_angle_response(
+        self, camera_vector: NDArray[np.float64], face_center: NDArray[np.float64]
+    ) -> NDArray[np.float64]:
+        """Cancel a spurious response of the checkpoint to head translation.
+
+        Normalization exists to make the network's output independent of
+        where the head sits. Measured on real sessions, it very nearly
+        succeeds in the geometric sense: when the head translates sideways
+        while the eyes hold one fixed target, the normalized-frame gaze yaw
+        that geometry *requires* changes by only -0.00008 deg/mm, i.e. it
+        should be invariant. The checkpoint instead swings -0.019 deg/mm.
+        That residual is not a scaled version of a real signal (there is no
+        real signal to scale), it is sensitivity the network should not have.
+
+        Left alone it lands almost entirely in camera-space gaze yaw, where
+        it accounts for the measured ~26% over-response to head translation
+        and drags the predicted screen point against the head at ~1.19 px/mm
+        (same sign in 14/14 recorded sessions).
+
+        `beta`, the camera->face-centre angle, is an exact geometric proxy
+        for lateral head position: it advances at deg(1/distance) per mm of
+        travel (measured +0.079 deg/mm) and is computed from head pose alone,
+        never from the network. Subtracting a multiple of it therefore
+        cancels the spurious term while touching nothing else. Because beta
+        is an absolute camera-space angle rather than a difference from some
+        reference pose, no per-session anchor is needed. A static head holds
+        beta almost fixed (0.12 deg spread, vs 1.48 deg under deliberate
+        motion), so this reduces to a constant offset there -- which the
+        personal screen calibration absorbs -- and only acts when the head
+        actually moves.
+
+        Only yaw is corrected: the same measurement found the pitch axis
+        neither consistent in sign nor comparable in size.
+        """
+        gain = float(self.config.face_angle_correction_gain)
+        if gain == 0.0:
+            return camera_vector
+        depth = float(face_center[2])
+        if not math.isfinite(depth) or depth <= 0.0:
+            return camera_vector
+        beta = math.atan2(float(face_center[0]), depth)
+        angle = gain * beta
+        cos_angle, sin_angle = math.cos(angle), math.sin(angle)
+        x, y, z = (float(value) for value in camera_vector)
+        return np.asarray(
+            [cos_angle * x + sin_angle * z, y, -sin_angle * x + cos_angle * z],
+            dtype=np.float64,
         )
 
     def infer_normalized_angles(

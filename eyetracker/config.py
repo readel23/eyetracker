@@ -67,6 +67,19 @@ class GazeConfig:
     image_size: tuple[int, int] = (224, 224)
     normalized_focal_length: float = 960.0
     normalized_distance_mm: float = 600.0
+    # Cancels a measured, model-side defect: the ETH-XGaze checkpoint's
+    # normalized-frame output should be invariant to pure head translation
+    # (geometry requires only -0.00008 deg/mm) but actually swings
+    # -0.019 deg/mm, which drags the predicted point against the head at
+    # ~1.19 px per mm of travel, same sign in 14/14 recorded sessions.
+    # Subtracting `gain * beta` from camera-frame gaze yaw, where beta is the
+    # purely geometric camera->face-centre angle, cancels it: residual drift
+    # falls 1.19 -> 0.385 px/mm (-68%) across those sessions. This is a
+    # property of one fixed checkpoint, not of a user, which is why a shared
+    # constant is appropriate rather than a per-session fit. Zero disables
+    # the correction and restores the previous behaviour.
+    # See docs/RESEARCH_LOG.md, 2026-08-21.
+    face_angle_correction_gain: float = -0.30
 
 
 @dataclass(frozen=True, slots=True)
