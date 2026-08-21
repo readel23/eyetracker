@@ -8,8 +8,8 @@ version = "0.1.0"
 description = "Low-latency, local-first desktop eye-tracking research application"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
-authors = [{ name = "OpenGaze contributors" }]
+license = { text = "Proprietary" }
+authors = [{ name = "OpenGaze" }]
 dependencies = [
   # 0.10.35 no longer publishes a stable Windows x86-64 wheel. 0.10.33 is
   # the newest stable AMD64 wheel with correct platform metadata.

@@ -386,7 +386,7 @@ real-camera calibration/benchmark is still required before judging accuracy.
 The downloader retrieves pinned, SHA-256-verified versions of Google's MediaPipe Face Landmarker
 and the MIT-published ETH-XGaze ResNet-18 checkpoint from `hysts/ptgaze`. Model binaries are
 gitignored and are not redistributed by this project. The ETH-XGaze training-data/commercial-use
-caveat is documented in `models/THIRD_PARTY_MODELS.md`. Project code is MIT licensed.
+caveat is documented in `models/THIRD_PARTY_MODELS.md`. Project code is proprietary; see `LICENSE`.
 
 V1 intentionally supports one person and one monitor. It does not implement eye-controlled mouse
 input, blink clicking, a virtual keyboard, cloud processing, or custom gaze-network training.

@@ -80,8 +80,9 @@ with the intended user, physical camera, and monitor:
 
 ## Licensing boundary
 
-The application source is MIT licensed and model binaries are not redistributed. The downloader
-uses pinned, verified upstream artifacts and the third-party notices document their licenses.
+The application source is proprietary (see `LICENSE`) and model binaries are not redistributed.
+The downloader uses pinned, verified upstream artifacts and the third-party notices document
+their licenses.
 The ETH-XGaze checkpoint's model card itself notes uncertainty around legal status of weights
 trained on datasets; commercial redistribution or deployment therefore needs its own legal review.
 This caveat does not affect local technical verification, but it prevents an unconditional legal
