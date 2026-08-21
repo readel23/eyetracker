@@ -3145,3 +3145,178 @@ Explicitly told the user this session's mandate was to find or land a large impr
 2. Live re-verification of Stage 0 now carries much higher expected value given today's retroactive confirmation -- worth prioritizing once a fresh calibration+benchmark pair exists.
 3. Near/far translation drift (+29/+36px): checked whether it shares the same root cause as yaw leakage (the pose-compensation gate's ~60% rejection rate) -- it does; sessions with near/far pose-benchmark data show the same all-or-nothing 5-dimensional correction (accepted ~40% of the time, matching the overall rate), so Hypothesis 1's negative finding (gate is not overly strict) applies here too. No separate depth-specific investigation performed beyond this.
 4. Record `exposure_locked` into the run bundle -- still open, unrelated to this entry.
+
+## 2026-08-21 — fixed a structural blind spot: every model-selection holdout was checking only the center ~60% of the screen
+
+### Root cause
+
+User ran the first calibration+benchmark pair recorded since Stage 0
+(cross-validated bias) and the exposure lock landed (2026-08-20 17:06:50).
+Live-verifying that session (`calibration-20260821-101129-943356.npz` +
+two same-sitting benchmarks) surfaced a new, independent structural issue:
+`validation_targets`, `final_validation_targets`, and
+`rescue_validation_targets` (`eyetracker/calibration/points.py`) all used
+hardcoded fractions clustering within roughly a 20-26% margin from each
+edge (e.g. x-ratios 0.20-0.80). The actual training grid
+(`dense_calibration_targets`, the live 25-point spiral) reaches within
+~2-4% of every edge -- a deliberate, previously-documented fix
+("the old eight-percent margin never taught the model the taskbar/menu
+strip"). So the model is trained across the full screen, but every single
+acceptance decision built on `self.validation` -- bias refinement
+(`_apply_global_bias_refinement`), the pose-compensation gate
+(`_decide_pose_refinement`/`should_accept_pose_refinement`), adaptive
+rescue triggering, model selection -- was graded and gated using a holdout
+that structurally never sampled the outer ~40% of the screen by area.
+
+Confirmed this is not cosmetic: bucketing the fresh session's error by
+target eccentricity showed 31-66px inside the validation holdout's own
+range (ecc <=0.75) vs 108.6px at ecc 0.75-1.2 (n=216 benchmark frames) --
+exactly the zone every acceptance gate could not see. Checked and ruled
+out the obvious confound (different target-count/distribution between the
+9-point validation set and 25-point benchmark): reweighting the benchmark
+to the validation grid's own eccentricity mix still gives 93.8px, barely
+different from the unweighted 97.6px -- the gap is not a sampling
+artifact.
+
+### Fix
+
+Rewrote all three functions to take an explicit `margin_ratio` parameter
+(matching the pattern `calibration_targets` -- unused live, kept only for
+a disjointness test -- already established in this same module) instead
+of inventing a new constant: 0.085 / 0.095 / 0.105 across the three
+functions. Chosen to be meaningfully tighter than the old ~0.20-0.26 while
+staying safely above the already-established "keeps the marker visible"
+floor (~0.04-0.06, per `dense_calibration_targets`'/`geometry_foundation_targets`'
+own margin comments), and to avoid colliding exactly with
+`calibration_targets`' own 0.1 margin or with `dense_calibration_targets`'
+specific ratios (checked directly: dense x-ratios
+{0.0225, 0.2613, 0.5, 0.7387, 0.9775}, y-ratios {0.04, 0.27, 0.5, 0.73,
+0.96} for the test monitor -- no overlap with 0.085/0.095/0.105).
+Region-string naming preserved exactly ("center" / "...-left"/"...-right"
+-> corner bucket / "...-edge"/"mid-side" -> edge bucket in
+`calculate_validation_metrics`), so downstream region-based reporting is
+unaffected.
+
+`_reuse_raw_confirmation_for_screen_selection` (an existing fast path that
+reuses the RAW-validation pass's own samples as the screen-model holdout
+when eligible) reads `self.validation.geometry_samples` from whichever of
+these functions ran -- traced the flow and confirmed it needs no separate
+change; it automatically inherits the wider coverage.
+
+`untouched_final_test_targets` and `drift_confirmation_targets` were not
+touched -- both are explicitly documented "report-only, never participate
+in model decisions" and already reach 0.12-0.18 margins, wider than
+anything being fixed here.
+
+### Verification
+
+Full suite (361 tests) and `ruff check`/`ruff format` pass unchanged --
+`test_target_sets_use_distinct_validation_locations` (which asserts no
+position collisions between calibration/dense/validation/final/rescue
+grids) passes with the new margins.
+
+This change could **not** be pre-validated against already-recorded
+sessions the way earlier fixes this week were: it changes which screen
+positions get shown to the user during live validation, so no historical
+`.npz` bundle contains gaze predictions at the new, tighter-margin
+coordinates. Per the project's own discipline (benchmark/recorded data is
+the ultimate judge), this needs a fresh live calibration to confirm its
+real effect, not just code-level review.
+
+### Honest risk this creates
+
+Widening the holdout will make its own reported error look worse (more
+honestly) and will change acceptance decisions across the board: bias
+refinement, pose compensation, and adaptive rescue all compare against a
+now-harder, more representative baseline. This could mean fewer
+corrections get accepted at first (since the bar is measured against a
+tougher, wider-coverage test) even where they would help -- the opposite
+failure mode from what this fix targets. Needs to be watched for on the
+next live session, not just assumed to be strictly better because the
+measurement is more honest.
+
+### Next
+
+1. Live: run a fresh calibration + benchmark and confirm this changes what
+   it should -- reported validation accuracy should now track the
+   independent benchmark much more closely (the whole point), without
+   under-accepting genuinely useful corrections.
+2. Still queued from the same live-verification session: the
+   `ray-affine` (independent holdout, 33px) vs `ray-local` (adaptive,
+   45px) model-selection question, frame drops (94-111 at 30.7Hz during
+   benchmarks), and recording `exposure_locked` into the run bundle.
+
+## 2026-08-21 (continued) — the remaining four items from the live-verification session: two explained as non-bugs, one fixed, one already covered
+
+Followed up on every item flagged when live-verifying the first
+post-Stage-0 session (`calibration-20260821-101129-943356.npz` + two
+same-sitting benchmarks).
+
+### `ray-affine` (33px) -> `ray-local` (45px) model-selection switch: not a separate bug
+
+Traced `select_model_on_independent_holdout` (`holdout_selection.py`): it
+always re-fits every model family fresh from `self.all_samples` and picks
+whichever scores best on the CURRENT holdout -- it has no "keep the
+previous choice unless meaningfully better" comparison built in by design.
+The two numbers seen live came from two different calls: the first
+selection reused the accepted RAW-confirmation holdout
+(`_reuse_raw_confirmation_for_screen_selection`), the second ran after
+adaptive-rescue samples had been added to `self.all_samples` and used
+`final_validation_targets()` -- one of the three holdout functions this
+session's main fix (below) widened. Not a distinct defect: the switch is
+exactly the kind of decision the widened-holdout fix already improves,
+since both selection points will now grade candidates on a more
+representative sample of the screen going forward.
+
+### Frame drops (94 -> 111 during the two benchmarks): not a bug, a cumulative counter
+
+`VisionPipeline._dropped_frames` (`vision/pipeline.py:53`) is initialized
+once in `__init__` and never reset per session or per benchmark run --
+confirmed by reading the whole file for any reset call, finding none. The
+two numbers reported live are a running total since the app started
+tracking, not a fresh count per benchmark; the +17 delta over roughly two
+minutes is unremarkable given capture/vision FPS were both essentially
+nominal (30.7/30.9 Hz against a 30 fps camera). No action taken.
+
+### 732mm -> 770mm distance discrepancy: two different, correctly-labeled anatomical points, not an error
+
+Traced `_face_eye_points_world` (`ui/geometry_scene.py:64-102`): "Raw
+solvePnP translation norm" is `norm(pose.translation_vector)` -- the
+distance from the camera to solvePnP's own coordinate origin (near the
+eye/nose anchor points used for the pose solve). "Geometry-scaled face
+distance" is `norm(translation + head_rotation @ FACE_CENTER_MODEL_MM)` --
+the distance to a *different* anthropometric point, `FACE_CENTER_MODEL_MM`,
+offset from that anchor by a fixed, rotation-independent vector (rotation
+preserves vector norms, so the ~38mm gap is exactly the physical distance
+between the two named reference points, not scale error). Both labels
+already say what they measure; there is nothing to fix. Retracting this
+from the open-issues list.
+
+### `exposure_locked` recording: fixed
+
+Added to `MainWindow._start_tracking()`'s post-start status-line block
+(`ui/main_window.py:1460-1466`, right where `active_device.exposure_locked`
+was already being read for the UI label): merges
+`{"exposure_locked": active_device.exposure_locked}` into
+`self._profile_context`, which already flows into every saved
+calibration/benchmark bundle via `_diagnostic_context()`. Previously this
+was only ever shown live and could never be checked against a recorded
+session afterward -- directly closes the gap noted repeatedly today
+(`check_pose_gate_too_strict.py`'s methodology section, and earlier
+Stage 1.1 verification attempts).
+
+### Verification
+
+Full suite (361 tests) and `ruff check` pass on both changed files;
+`ruff format --check` flagged two pre-existing style deviations elsewhere
+in `main_window.py` (an unrelated version-label line and one line adjacent
+to, but not part of, this change) that predate this session's edits --
+confirmed via `git diff` that neither line is part of the actual diff.
+Left untouched to avoid unrelated reformatting churn.
+
+### Next
+
+1. Live: run a fresh calibration + benchmark to confirm the widened
+   holdouts change model-selection/acceptance decisions as intended, and
+   that `exposure_locked` now appears in the saved bundle's context.
+2. Everything else from today's earlier entries stands unchanged.

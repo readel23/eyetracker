@@ -1464,6 +1464,13 @@ class MainWindow(QMainWindow):
             self.model_status.setText(
                 f"{self.model_status.text()} · {self._tr('Exposure')}: {lock_label}"
             )
+            # Surface into saved run bundles too -- previously only shown live,
+            # so whether exposure was actually locked could never be checked
+            # against recorded sessions afterward (docs/RESEARCH_LOG.md).
+            self._profile_context = {
+                **self._profile_context,
+                "exposure_locked": active_device.exposure_locked,
+            }
         if calibration_metrics is not None:
             self.calibration_status.setText(
                 f"{calibration_quality_grade(calibration_metrics, monitor)} · "

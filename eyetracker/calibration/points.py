@@ -124,47 +124,92 @@ def dense_calibration_targets(monitor: MonitorGeometry) -> tuple[CalibrationTarg
     )
 
 
-def validation_targets(monitor: MonitorGeometry) -> tuple[CalibrationTarget, ...]:
+def validation_targets(
+    monitor: MonitorGeometry, margin_ratio: float = 0.085
+) -> tuple[CalibrationTarget, ...]:
+    """First independent holdout, checked while the screen model is being
+    selected.
+
+    The margin used to sit at ~20-26% from each edge (0.20-0.26 x/y ratios)
+    across this, `final_validation_targets`, and `rescue_validation_targets`
+    -- while the actual training grid (`dense_calibration_targets`) reaches
+    within ~2-4% of every edge. That meant every model-selection/acceptance
+    decision (bias refinement, pose-compensation gate, adaptive triggers)
+    was blind to roughly the outer 40% of the screen by area, exactly the
+    zone real recorded sessions show close to double the centre error
+    (docs/RESEARCH_LOG.md, 2026-08-21). Tightened to reach genuinely near
+    the trained edge instead of inventing a new margin from nothing: reuses
+    the same 0.1-ish scale already established by `calibration_targets`
+    elsewhere in this module, offset slightly (0.085/0.095/0.105 across the
+    three holdout functions) so no holdout point coincides with another
+    grid's position (`test_target_sets_use_distinct_validation_locations`).
+    """
+    if not 0.0 < margin_ratio < 0.5:
+        raise ValueError("validation margin ratio must be between zero and one half")
     width = monitor.pixel_width
     height = monitor.pixel_height
+    left = width * margin_ratio
+    right = width * (1.0 - margin_ratio)
+    top = height * margin_ratio
+    bottom = height * (1.0 - margin_ratio)
     return (
         CalibrationTarget(width * 0.46, height * 0.44, "center"),
-        CalibrationTarget(width * 0.26, height * 0.24, "inner-top-left"),
-        CalibrationTarget(width * 0.74, height * 0.24, "inner-top-right"),
-        CalibrationTarget(width * 0.74, height * 0.76, "inner-bottom-right"),
-        CalibrationTarget(width * 0.26, height * 0.76, "inner-bottom-left"),
-        CalibrationTarget(width * 0.50, height * 0.20, "upper-edge"),
-        CalibrationTarget(width * 0.50, height * 0.80, "lower-edge"),
+        CalibrationTarget(left, top, "inner-top-left"),
+        CalibrationTarget(right, top, "inner-top-right"),
+        CalibrationTarget(right, bottom, "inner-bottom-right"),
+        CalibrationTarget(left, bottom, "inner-bottom-left"),
+        CalibrationTarget(width * 0.50, top, "upper-edge"),
+        CalibrationTarget(width * 0.50, bottom, "lower-edge"),
     )
 
 
-def final_validation_targets(monitor: MonitorGeometry) -> tuple[CalibrationTarget, ...]:
-    """Second unseen holdout used after adaptive targets have entered training."""
+def final_validation_targets(
+    monitor: MonitorGeometry, margin_ratio: float = 0.095
+) -> tuple[CalibrationTarget, ...]:
+    """Second unseen holdout used after adaptive targets have entered
+    training. See `validation_targets` for why the margin was tightened.
+    """
+    if not 0.0 < margin_ratio < 0.5:
+        raise ValueError("validation margin ratio must be between zero and one half")
     width = monitor.pixel_width
     height = monitor.pixel_height
+    left = width * margin_ratio
+    right = width * (1.0 - margin_ratio)
+    top = height * margin_ratio
+    bottom = height * (1.0 - margin_ratio)
     return (
         CalibrationTarget(width * 0.54, height * 0.56, "center"),
-        CalibrationTarget(width * 0.34, height * 0.30, "inner-top-left"),
-        CalibrationTarget(width * 0.66, height * 0.30, "inner-top-right"),
-        CalibrationTarget(width * 0.66, height * 0.70, "inner-bottom-right"),
-        CalibrationTarget(width * 0.34, height * 0.70, "inner-bottom-left"),
-        CalibrationTarget(width * 0.20, height * 0.50, "mid-side"),
-        CalibrationTarget(width * 0.80, height * 0.50, "mid-side"),
+        CalibrationTarget(left, top, "inner-top-left"),
+        CalibrationTarget(right, top, "inner-top-right"),
+        CalibrationTarget(right, bottom, "inner-bottom-right"),
+        CalibrationTarget(left, bottom, "inner-bottom-left"),
+        CalibrationTarget(left, height * 0.5, "mid-side"),
+        CalibrationTarget(right, height * 0.5, "mid-side"),
     )
 
 
-def rescue_validation_targets(monitor: MonitorGeometry) -> tuple[CalibrationTarget, ...]:
-    """Third model-selection holdout after an optional precision-rescue pass."""
+def rescue_validation_targets(
+    monitor: MonitorGeometry, margin_ratio: float = 0.105
+) -> tuple[CalibrationTarget, ...]:
+    """Third model-selection holdout after an optional precision-rescue
+    pass. See `validation_targets` for why the margin was tightened.
+    """
+    if not 0.0 < margin_ratio < 0.5:
+        raise ValueError("validation margin ratio must be between zero and one half")
     width = monitor.pixel_width
     height = monitor.pixel_height
+    left = width * margin_ratio
+    right = width * (1.0 - margin_ratio)
+    top = height * margin_ratio
+    bottom = height * (1.0 - margin_ratio)
     return (
         CalibrationTarget(width * 0.50, height * 0.58, "center"),
-        CalibrationTarget(width * 0.28, height * 0.36, "inner-top-left"),
-        CalibrationTarget(width * 0.72, height * 0.36, "inner-top-right"),
-        CalibrationTarget(width * 0.72, height * 0.64, "inner-bottom-right"),
-        CalibrationTarget(width * 0.28, height * 0.64, "inner-bottom-left"),
-        CalibrationTarget(width * 0.42, height * 0.16, "upper-edge"),
-        CalibrationTarget(width * 0.58, height * 0.84, "lower-edge"),
+        CalibrationTarget(left, top, "inner-top-left"),
+        CalibrationTarget(right, top, "inner-top-right"),
+        CalibrationTarget(right, bottom, "inner-bottom-right"),
+        CalibrationTarget(left, bottom, "inner-bottom-left"),
+        CalibrationTarget(width * 0.42, top, "upper-edge"),
+        CalibrationTarget(width * 0.58, bottom, "lower-edge"),
     )
 
 
