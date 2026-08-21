@@ -80,6 +80,16 @@ class GazeConfig:
     # the correction and restores the previous behaviour.
     # See docs/RESEARCH_LOG.md, 2026-08-21.
     face_angle_correction_gain: float = -0.30
+    # The same defect on the pitch axis. Vertical and depth head motion
+    # could not be separated in recorded captures, but the combined
+    # geometric angle beta_pitch = atan2(-face_y, face_z) explains the
+    # residual with one coefficient, same sign in 14/14 sessions
+    # (pooled R^2 = 0.91): residual slope falls 13.59 -> 2.61 px/deg (-81%)
+    # across those sessions. Its static/motion safety margin is smaller
+    # than the yaw correction's (4.4x vs 12.7x), so watch static accuracy
+    # after enabling it live. Zero disables it.
+    # See docs/RESEARCH_LOG.md, 2026-08-21.
+    face_pitch_correction_gain: float = 0.27
 
 
 @dataclass(frozen=True, slots=True)

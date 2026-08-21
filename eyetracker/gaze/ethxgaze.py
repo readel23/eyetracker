@@ -366,7 +366,7 @@ class ETHXGazeEstimator(GazeEstimator):
     def _correct_face_angle_response(
         self, camera_vector: NDArray[np.float64], face_center: NDArray[np.float64]
     ) -> NDArray[np.float64]:
-        """Cancel a spurious response of the checkpoint to head translation.
+        """Cancel a spurious response of the checkpoint to head position.
 
         Normalization exists to make the network's output independent of
         where the head sits. Measured on real sessions, it very nearly
@@ -382,35 +382,60 @@ class ETHXGazeEstimator(GazeEstimator):
         and drags the predicted screen point against the head at ~1.19 px/mm
         (same sign in 14/14 recorded sessions).
 
-        `beta`, the camera->face-centre angle, is an exact geometric proxy
+        `beta_yaw`, the camera->face-centre yaw, is an exact geometric proxy
         for lateral head position: it advances at deg(1/distance) per mm of
         travel (measured +0.079 deg/mm) and is computed from head pose alone,
         never from the network. Subtracting a multiple of it therefore
-        cancels the spurious term while touching nothing else. Because beta
-        is an absolute camera-space angle rather than a difference from some
+        cancels the spurious term while touching nothing else. Because it is
+        an absolute camera-space angle rather than a difference from some
         reference pose, no per-session anchor is needed. A static head holds
-        beta almost fixed (0.12 deg spread, vs 1.48 deg under deliberate
+        beta_yaw almost fixed (0.12 deg spread, vs 1.48 deg under deliberate
         motion), so this reduces to a constant offset there -- which the
         personal screen calibration absorbs -- and only acts when the head
         actually moves.
 
-        Only yaw is corrected: the same measurement found the pitch axis
-        neither consistent in sign nor comparable in size.
+        The pitch axis carries the same defect, in the direct pitch analog
+        `beta_pitch = atan2(-face_y, face_z)`. Vertical translation and
+        depth translation could not be cleanly separated from each other in
+        recorded pose-benchmark captures (both guided-motion steps turned
+        out to move the head along both axes at once, |corr| > 0.5 in most
+        sessions), but `beta_pitch` alone -- the geometrically exact
+        combination of the two -- explains the residual with a single
+        coefficient, same sign in 14/14 sessions, pooled R^2 = 0.91. This
+        both confirms it is the same mechanism as yaw and makes the
+        combination the correction actually needs, without requiring the
+        two axes to be untangled first. A static head holds beta_pitch to a
+        smaller (4.4x, vs yaw's 12.7x) but still real motion/static ratio,
+        so this correction has a less comfortable safety margin than yaw's;
+        watch static accuracy specifically after enabling it live.
         """
-        gain = float(self.config.face_angle_correction_gain)
-        if gain == 0.0:
+        yaw_gain = float(self.config.face_angle_correction_gain)
+        pitch_gain = float(self.config.face_pitch_correction_gain)
+        if yaw_gain == 0.0 and pitch_gain == 0.0:
             return camera_vector
         depth = float(face_center[2])
         if not math.isfinite(depth) or depth <= 0.0:
             return camera_vector
-        beta = math.atan2(float(face_center[0]), depth)
-        angle = gain * beta
-        cos_angle, sin_angle = math.cos(angle), math.sin(angle)
-        x, y, z = (float(value) for value in camera_vector)
-        return np.asarray(
-            [cos_angle * x + sin_angle * z, y, -sin_angle * x + cos_angle * z],
-            dtype=np.float64,
-        )
+        vector = camera_vector
+        if yaw_gain != 0.0:
+            beta_yaw = math.atan2(float(face_center[0]), depth)
+            angle = yaw_gain * beta_yaw
+            cos_angle, sin_angle = math.cos(angle), math.sin(angle)
+            x, y, z = (float(value) for value in vector)
+            vector = np.asarray(
+                [cos_angle * x + sin_angle * z, y, -sin_angle * x + cos_angle * z],
+                dtype=np.float64,
+            )
+        if pitch_gain != 0.0:
+            beta_pitch = math.atan2(-float(face_center[1]), depth)
+            angle = pitch_gain * beta_pitch
+            cos_angle, sin_angle = math.cos(angle), math.sin(angle)
+            x, y, z = (float(value) for value in vector)
+            vector = np.asarray(
+                [x, cos_angle * y - sin_angle * z, sin_angle * y + cos_angle * z],
+                dtype=np.float64,
+            )
+        return vector
 
     def infer_normalized_angles(
         self, normalized_face_bgr: NDArray[np.uint8]

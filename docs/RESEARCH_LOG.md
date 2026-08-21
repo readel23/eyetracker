@@ -3788,3 +3788,224 @@ entry). New diagnostic scripts added: `check_beta_proxy_accuracy.py`,
 4. Camera-orientation cross-session averaging: a real, quantified,
    1.38-degree-std opportunity, but needs its own design (persistence
    location, change-detection guard) rather than a quick patch.
+
+## 2026-08-21 (continued 5) — retracting the "new Z-axis defect" claim: it is not separable from the Y-axis defect with the current capture protocol
+
+### What the previous entry got wrong
+
+The previous entry reported a "new, well-evidenced" Z-axis (depth) defect
+(14/14 sessions, median 1.236 px/mm) from a pooled |screen error| vs depth
+regression on the near/far pose-benchmark steps, and explicitly flagged
+the pooled-comparison confound as a reason not to trust a quick check --
+but did not follow through and apply the same per-session-regression
+discipline that made the X-axis finding trustworthy. Doing that now
+overturns the claim.
+
+### Per-session regression, done properly
+
+Regressed RAW error_x and error_y separately against eye distance
+(norm of the ray origin) within each session, on the near/far/centre
+steps only:
+
+```
+error_x vs distance: median -0.164 px/mm  (2 positive / 12 negative -- small, near coin flip)
+error_y vs distance: median +1.122 px/mm  (13 positive / 1 negative -- looked like a strong, real effect)
+```
+
+The Y-dominance immediately looked suspicious given the camera's ~15 deg
+pitch: leaning toward/away from the screen with a tilted camera plausibly
+moves the head vertically in camera coordinates too, not purely in depth.
+
+### The confound, confirmed directly
+
+```
+corr(distance, head_y) during near/far: median ~0.9, range [0.55, 0.99] across 14 sessions
+```
+
+Very strong. Multiple regression of error_y on distance AND head_y
+together:
+
+```
+distance coefficient, head_y NOT controlled: median +1.122 px/mm (13/14 positive)
+distance coefficient, head_y controlled    : median +0.364 px/mm (8/14 positive -- collapses to a coin flip)
+```
+
+Controlling for head_y drops the coefficient 68% and destroys the sign
+consistency the whole "this is real" argument rested on. This is the
+classic multicollinearity signature (compare to the X-axis check, where
+controlling for yaw left the head-X coefficient's sign and magnitude
+essentially unchanged -- the two cases look identical in setup but landed
+on opposite conclusions, which is exactly why the per-session discipline
+matters more than the setup superficially looking the same).
+
+### Tried to use the Y-axis defect as a clean reference instead -- also confounded
+
+Hoped to residualize using the independently-measured Y-axis slope
+(+0.36 px/mm, from the dedicated shift-up/shift-down steps) as a trusted
+anchor. Checked whether THAT protocol is itself clean:
+
+```
+corr(head_y, distance) during shift-up/shift-down: median ~-0.7, range [-0.19, -0.89]
+```
+
+Also substantially confounded, in the opposite direction. Leaning the
+head up/down evidently also changes distance to the camera in this
+capture, plausibly because the pivot point of a real head tilt is not
+the camera's optical centre. Neither guided-motion step in the current
+protocol isolates its named axis cleanly enough to separate a Y-specific
+effect from a Z-specific one.
+
+### Honest conclusion
+
+**There is a real, consistent, sizeable systematic error during both the
+near/far and shift-up/shift-down pose-benchmark steps** (~1-1.9 px per mm
+of the dominant coupled motion, same sign in the large majority of
+sessions for each protocol) **but it cannot be cleanly attributed to depth
+specifically, vertical position specifically, or some combination, using
+data already recorded.** The "new Z-axis defect" and, to a lesser extent,
+the "Y-axis analog" from two entries ago should both be read as "a real
+combined vertical/depth effect exists, decomposition unresolved" rather
+than as two separately confirmed, independent findings.
+
+This does **not** affect the shipped X-axis (lateral translation) fix: that
+finding's own yaw-confound check used a much weaker correlation
+(median |corr(head_x, yaw)| well under the 0.55-0.99 seen here) and left
+the coefficient's sign and magnitude essentially unchanged, and the fix
+was separately validated through an actual full-pipeline refit-and-test on
+independent benchmark data (previous entry: -2.0% median benchmark error).
+Both are real, independent pieces of evidence the Y/Z case does not have.
+
+### Why this happened, and what it says about the capture protocol
+
+Both entries this session skipped straight to a plausible-looking
+per-session slope and treated cross-session sign consistency as
+sufficient proof, the same bar that worked for X. It is necessary but not
+sufficient: X also needed (and got) a confound check against the one
+other large, established effect (yaw leakage) before being trusted, and
+that check happened to come back clean. It should have been standard
+practice for every new per-session-slope finding, not applied
+inconsistently. A related, distinct issue: `PoseRobustnessSession`'s
+guided-motion steps are labelled as if they isolate single axes
+(`shift-up`, `near`, ...), but in practice human motion coupled with a
+tilted camera mount does not decompose along those labels the way the
+names imply -- this is a real property of the current protocol, not just
+an analysis oversight, and would need deliberately decorrelated capture
+positions (not just "near" and "far" as if pure depth) to resolve with
+live data.
+
+### Verification
+
+Read-only analysis; no production code changed. New scripts:
+`check_depth_defect_mechanism.py`, `check_depth_vs_heady_confound.py`.
+
+### Next
+
+1. The combined Y/Z effect remains real and worth fixing eventually, but
+   needs either (a) a redesigned capture protocol with deliberately
+   decorrelated distance/vertical-position combinations, or (b) enough
+   pooled sessions with varying head_y/distance correlation signs that a
+   population-level regression could separate the two despite per-session
+   confounding -- neither attempted here.
+2. Live verification of the shipped X-axis fix remains the top item once
+   a calibration is possible; unaffected by this retraction.
+3. Camera-orientation cross-session averaging idea from two entries ago
+   stands unchanged.
+
+## 2026-08-21 (continued 6) — the Y/Z retraction resolved: same defect, same mechanism, on the pitch axis; fix shipped
+
+### Where the previous entry's retraction left off
+
+The immediately preceding entry retracted the "new Z-axis defect" claim
+after finding that neither guided-motion protocol (near/far, shift-up/
+shift-down) isolates its named axis cleanly -- both show strong
+distance<->head_y coupling (|corr| mostly 0.5-0.99). It left the combined
+vertical/depth effect as "real, unresolved decomposition" and suggested
+either a redesigned capture protocol or a population-level regression as
+possible next steps.
+
+### The direct pitch analog of beta_yaw resolves it
+
+The shipped yaw fix used `beta_yaw = atan2(face_x, face_z)` -- the exact
+geometric angle of the eye position relative to the camera axis, which
+combines lateral position and depth the way normalization geometry
+actually does. The natural pitch analog is
+`beta_pitch = atan2(-face_y, face_z)`, which combines vertical position
+and depth the same way. Tested it directly instead of continuing to treat
+head_y and distance as separate linear terms:
+
+```
+per-session beta_pitch slope: 14/14 sessions same sign (median -13.59 px/deg)
+pooled (per-session-intercept) regression: R^2 = 0.910
+leave-one-session-out stability: range [-13.78, -12.51], std 0.30 (2.3% of the coefficient)
+```
+
+This is a materially cleaner result than the two-predictor (distance,
+head_y) model managed within any single session, and it is the correct
+generalization to test: the earlier attempts were fitting an approximation
+(a linear combination of two confounded terms) when the exact geometric
+combination was available and was, in retrospect, the obvious next thing
+to try given the yaw fix's own structure. **The Y-axis and Z-axis findings
+from two entries ago are the same single defect, on the pitch axis,
+observed through two different (confounded) guided-motion protocols.**
+
+### Fix, validated the same way as yaw
+
+Swept the pitch-correction gain on real data (`test_pitch_angle_correction.py`,
+same methodology as the yaw sweep -- judged on both the targeted slope and
+RAW screen error):
+
+```
+gain=0.00 (off): median |slope| 13.590 px/deg
+gain=+0.27     : median |slope|  2.610 px/deg  (-81%), 13/14 sessions improved, RAW error unaffected
+```
+
+An 81% reduction, larger than yaw's 68%.
+
+**Safety margin is smaller than yaw's.** beta_pitch's motion/static ratio
+is 4.4x (0.30 deg static spread vs 1.31 deg under deliberate motion),
+against beta_yaw's 12.7x. Static-head injected noise: median 4.5px (1
+sigma), versus yaw's 2.0px. Still a clearly favourable trade (removes
+~11 px/deg against real head motion for ~4.5px of static risk), but this
+is flagged explicitly rather than assumed comparable to yaw's much larger
+margin -- worth watching static accuracy specifically once live.
+
+### Implementation
+
+Added `GazeConfig.face_pitch_correction_gain` (default 0.27) and extended
+`ETHXGazeEstimator._correct_face_angle_response` to apply the pitch
+rotation (about the camera X axis) after the existing yaw rotation (about
+Y), both driven by the same `face_center` already computed for
+normalization -- no new inputs needed. Verified the composition does not
+interact badly on real data (`check_joint_correction_effect.py`): applying
+both together reproduces each axis's own isolated result almost exactly
+(X: 1.19 -> 0.39 px/mm, 11/14 improved; Y: 13.59 -> 2.62 px/deg, 13/14
+improved -- both match the single-axis sweeps to within rounding).
+
+Six new tests in `tests/test_face_angle_correction.py` mirror the yaw
+tests: identity at beta_pitch=0, exact `gain * beta_pitch` rotation
+(sign confirmed against the actual rotation matrix rather than derived
+by hand, after that exact hand-derivation was wrong on the first attempt
+-- caught by running the test, not by re-deriving more carefully), yaw/norm
+preservation, a composition test that both gains active together do not
+interfere, and a full physics test that injects the real defect (this time
+as a combination of vertical and depth offsets, matching what real
+captures actually show) and requires >90% of the resulting drift removed.
+373 tests pass total (6 new), `ruff check`/`format` clean.
+
+### Verification
+
+All read-only analysis plus the two config/estimator edits already
+described. Not yet live-validated -- same caveat as the yaw fix.
+Rollback is `face_pitch_correction_gain = 0.0`.
+
+### Next
+
+1. Live verification of both corrections together is now the single
+   highest-value next step -- unchanged in priority, now covering two
+   axes instead of one.
+2. Given the smaller safety margin, if static accuracy regresses live,
+   try a reduced pitch gain before disabling it outright (the sweep curve
+   was smooth, not a cliff -- e.g. gain=0.19 already achieves most of the
+   benefit at a lower magnitude, see the swept table).
+3. Camera-orientation cross-session averaging idea stands unchanged from
+   two entries ago.
