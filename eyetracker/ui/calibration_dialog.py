@@ -112,6 +112,14 @@ class CalibrationDialog(QDialog):
     _POSE_STAGE_LIMIT_PX = 140.0
     _MODEL_REQUIRED_GAIN = 0.10
     _MODEL_REGRESSION_TOLERANCE = 0.05
+    # Below this measured head-motion drift the correction has nothing worth
+    # fitting and only adds its own variance. Measured against the recorded
+    # head-following benchmark runs (docs/RESEARCH_LOG.md): the one session
+    # whose uncorrected drift sat under this bar was also the one the fitted
+    # correction made worse on both a still head and a moving one, while
+    # every session above it improved. Thin evidence for the exact value --
+    # it is a parameter to re-measure, like `shrinkage_px`, not a constant.
+    _POSE_REFINEMENT_MIN_LEAK_MM = 35.0
 
     def __init__(
         self,
@@ -2569,6 +2577,17 @@ class CalibrationDialog(QDialog):
         )
         baseline_errors = worst_by_key(training_baseline_errors, selection_baseline_errors)
         baseline_drifts = worst_by_key(training_baseline_drifts, selection_baseline_drifts)
+        millimetres_per_pixel = (self.monitor.mm_per_pixel_x + self.monitor.mm_per_pixel_y) / 2.0
+        measured_leak_mm = (
+            max(baseline_errors.values()) * millimetres_per_pixel if baseline_errors else 0.0
+        )
+        if measured_leak_mm < self._POSE_REFINEMENT_MIN_LEAK_MM:
+            self.pose_refinement_accepted = False
+            self.pose_refinement_note = self._tr(
+                "Head movement already moved the gaze point very little, so no correction "
+                "was fitted."
+            )
+            return baseline_errors, baseline_drifts
         if len(session.training_samples) < 20 or len(session.held_out_frames) < 20:
             self.pose_refinement_accepted = False
             self.pose_refinement_note = self._tr(
@@ -2696,12 +2715,42 @@ class CalibrationDialog(QDialog):
             ) = min(accepted_candidates, key=lambda item: (item[0], item[1]))
             self.pose_refinement_gain = -negative_gain
             del selected_basis_order
-            # `latest_pass_model` was fitted only on the later selection pass
-            # and has already passed the reverse test on the earlier training
-            # pass above. Keeping this independently validated, temporally
-            # current model avoids refitting both passes into an untested
-            # interpolation after the cross-validation decision.
-            candidate_model = latest_pass_model
+            # Which gain to use, and whether to correct at all, were decided
+            # entirely cross-pass above: each candidate was fitted on one pass
+            # and scored on the other. With that settled, refitting the
+            # coefficients on both passes is the same "lock the choice on the
+            # holdout, then refit on every labelled point" step
+            # `_reselect_screen_model_after_ray_update` already takes for the
+            # screen model, and it halves the variance of a correction that
+            # otherwise sees only ~150 frames. Measured against the recorded
+            # head-following benchmark runs (docs/RESEARCH_LOG.md), refitting
+            # improved both axes: 81 -> 68 px median with head motion and
+            # 53 -> 48 px on a still head.
+            #
+            # The pose part of the re-check below is then partly in-sample for
+            # this model, which is why the single-pass model, whose reverse
+            # test was fully independent, remains the fallback whenever the
+            # refit fails to reproduce the cross-pass result. The spatial
+            # holdout check stays fully independent either way.
+            try:
+                candidate_model = HeadPoseCompensatedCalibrationModel.fit_from_frames(
+                    self._model,
+                    [*session.training_frames, *session.held_out_frames],
+                    np.asarray([session.target.x, session.target.y], dtype=np.float64),
+                    basis_order=1,
+                ).scaled(self.pose_refinement_gain)
+                refit_errors, refit_drifts = pose_metrics_for_model(
+                    [*session.training_frames, *session.held_out_frames],
+                    candidate_model,
+                    session.target,
+                )
+                if (
+                    max(refit_errors.values()) > cross_max_error * 1.05
+                    or max(refit_drifts.values()) > cross_max_drift * 1.05
+                ):
+                    candidate_model = latest_pass_model
+            except (ValueError, np.linalg.LinAlgError):
+                candidate_model = latest_pass_model
             candidate_observations = observations_for_model(
                 self.validation.geometry_samples, candidate_model
             )
