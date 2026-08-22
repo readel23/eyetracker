@@ -993,3 +993,53 @@ def test_camera_aim_uses_metric_eye_origin_and_physical_bottom_anchor() -> None:
     assert estimate.rotation_deg[1] == pytest.approx(15.0, abs=2.0)
     assert eye_monitor[0] == pytest.approx(0.0, abs=2.0)
     assert eye_monitor[1] == pytest.approx(0.0, abs=2.0)
+
+
+def test_depth_aware_pose_compensation_round_trips_through_a_saved_profile() -> None:
+    """The five-state variant is what a real session with near/far produces.
+
+    An earlier test covers the four-state (rotation + face-centre) form. Once
+    the depth legs are present the model gains a fifth state and an 11-row
+    coefficient block, which is the shape a live profile now actually stores,
+    so its serialization needs its own cover.
+    """
+    targets = np.asarray(
+        [(x, y) for y in (144.0, 720.0, 1296.0) for x in (256.0, 1280.0, 2304.0)],
+        dtype=np.float64,
+    )
+    features = np.asarray([_pose_feature(x, y) for x, y in targets for _ in range(3)])
+    base = RobustGazeCalibrationModel("neural", local_correction=False)
+    base.fit(features, np.repeat(targets, 3, axis=0))
+    specs = (
+        ("center", 0.0, 0.0, 0.0, 0.0, 0.0),
+        ("left", -12.0, 0.0, 0.0, 0.0, 0.0),
+        ("right", 12.0, 0.0, 0.0, 0.0, 0.0),
+        ("up", 0.0, -9.0, 0.0, 0.0, 0.0),
+        ("down", 0.0, 9.0, 0.0, 0.0, 0.0),
+        ("shift-left", 0.0, 0.0, -30.0, 0.0, 0.0),
+        ("shift-right", 0.0, 0.0, 30.0, 0.0, 0.0),
+        ("shift-up", 0.0, 0.0, 0.0, -24.0, 0.0),
+        ("shift-down", 0.0, 0.0, 0.0, 24.0, 0.0),
+        ("near", 0.0, 0.0, 0.0, 0.0, -45.0),
+        ("far", 0.0, 0.0, 0.0, 0.0, 45.0),
+    )
+    frames = []
+    for step, yaw, pitch, head_x, head_y, depth in specs:
+        for jitter in (-0.20, -0.08, 0.08, 0.20):
+            frame = _pose_frame(
+                step, yaw + jitter, pitch - jitter * 0.25, head_x=head_x, head_y=head_y
+            )
+            features = frame.sample.features.copy()
+            features[FEATURE_NAMES.index("head_z")] = 600.0 + depth
+            features[FEATURE_NAMES.index("gaze_pitch")] += depth * 0.05
+            frames.append(PoseCalibrationFrame(step, replace(frame.sample, features=features)))
+
+    candidate = HeadPoseCompensatedCalibrationModel.fit_from_frames(
+        base, frames, np.asarray([1280.0, 720.0], dtype=np.float64), basis_order=1
+    )
+
+    assert candidate.neutral_pose.shape == (5,)
+    assert candidate.coefficients.shape == (11, 2)
+    every_feature = np.asarray([frame.sample.features for frame in frames])
+    restored = calibration_model_from_dict(candidate.to_dict())
+    assert restored.predict(every_feature) == pytest.approx(candidate.predict(every_feature))

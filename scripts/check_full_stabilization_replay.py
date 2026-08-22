@@ -306,9 +306,7 @@ for path in sorted(RUNS.glob("calibration-*.npz")):
             for name in ("training", "validation", "pose")
         }
         candidate = stabilized_screen_factories()[FAMILY]()
-        candidate.fit(
-            stabilized["training"], data["training_targets"], data["training_weights"]
-        )
+        candidate.fit(stabilized["training"], data["training_targets"], data["training_weights"])
         candidate_holdout = make_holdout(stabilized["validation"])
         candidate_metrics = spatial_metrics(candidate, candidate_holdout, monitor)
         if not SPATIAL_GUARD or spatial_guard_passes(base_metrics, candidate_metrics):
@@ -351,4 +349,6 @@ motion_after = np.asarray([r[4] for r in rows])
 print(f"  median static      {np.median(static_before):6.1f} -> {np.median(static_after):6.1f} px")
 print(f"  median head-motion {np.median(motion_before):6.0f} -> {np.median(motion_after):6.0f} px")
 print(f"  worst  head-motion {np.max(motion_before):6.0f} -> {np.max(motion_after):6.0f} px")
-print(f"  sessions where static regressed: {(static_after > static_before + 2.0).sum()}/{len(rows)}")
+print(
+    f"  sessions where static regressed: {(static_after > static_before + 2.0).sum()}/{len(rows)}"
+)

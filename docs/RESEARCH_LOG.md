@@ -4154,3 +4154,197 @@ specifically needs revisiting as more sessions/users accumulate.
    sitting's "holdout" and "training" data are both drawn from the same
    short-timescale correlated noise process, so they agree with each
    other far more than either agrees with a fresh sitting).
+
+## 2026-08-22 — two silent switch-offs found: the entire head-motion correction stack was being discarded every session
+
+### Context
+
+User reported, from live use: the head pitch readout shows -14.8 deg with
+the head level, benchmarks look acceptable on a still head, but in ordinary
+use the gaze point sits "significantly above or below" where they are
+looking. Starting point was the calibration report of session
+`calibration-20260822-160411-907696`: static holdout 32 px median, but
+`pose_left_error_px` 398, `pose_down_error_px` 209, `pose_max_drift_px` 376,
+and the note "Head-movement refinement skipped because the up/down or
+left/right motion direction could not be confirmed."
+
+### Finding 1 — the pitch readout was right, and in the wrong frame
+
+`camera_rotation_deg` for this setup is (+0.4, +14.9, -2.4) with the lens
+measured 168 mm below screen centre: the camera is aimed up at the face, so
+solvePnP reports an upright user as -14.9 deg of pitch relative to the
+*lens*. Composing the measured camera rotation with the measured head
+rotation gives (yaw +0.3, pitch +1.0, roll +0.3) deg, i.e. exactly the
+"about zero" the user expected. Every internal consumer -- ETH-XGaze
+normalization, the feature vector, both pose corrections -- needs the
+camera-frame value, so only the readout was converted
+(`head_rotation_camera_to_monitor`, display only).
+
+### Finding 2 — the motion-direction confirmation cannot succeed on a correct session
+
+The pose stage locks the numeric sign of "left"/"up" from whatever the user
+actually did, then asks "right"/"down" to confirm by moving the opposite
+way. Confirmation counted *consecutive wrong-signed frames* and declared a
+conflict at 5 of them (0.17 s at 30 Hz). But the instruction spanning both
+legs is presented once and reads "Slowly turn left, right, left, then right
+once more" -- so during the "right" leg the user genuinely dwells at the
+left extreme, and the leg additionally begins with the head still parked
+there (the intra-manoeuvre settle window is 0.20 s). A user following the
+instruction produces exactly the evidence the check treats as proof of
+confusion.
+
+This was diagnosed once before (2026-08-20) and treated by raising the run
+length from 3 to 5. That could not have worked: the failure is structural,
+not a threshold. The flag's only consequence is `_decide_pose_refinement`
+skipping the entire head-motion correction.
+
+Confirmation now turns on whether the leg ever reaches the opposite
+excursion at all. Reaching it once settles the axis permanently; a conflict
+needs sustained evidence of sitting at the locked leg's extreme having never
+reached the opposite one. The flag is derived from those two counters rather
+than latched, so a late genuine excursion clears it.
+
+**Measured effect.** `scripts/check_pose_gate_after_conflict_fix.py` replays
+the live decision (per-gain cross-pass safety, then the stricter final
+both-passes re-check) over 17 recorded sessions. The correction is applied
+in 16 of them. Worst head-direction error, median over sessions: 342 -> 142
+px. On the user's own latest session: 398 -> 89 px, with the static holdout
+essentially unchanged (32.4 -> 34.1 px).
+
+### Finding 3 — where the leak actually lives, measured in the network's own output space
+
+ETH-XGaze normalization aims the virtual camera at the face centre, so
+rotating the head about the neck barely moves that direction: for a held
+centre target, the gaze direction the geometry requires *in the normalized
+frame* is constant to within +-0.1 deg across the whole manoeuvre. Any
+change in the network's normalized output is therefore its own error, with
+no calibration model or screen projection in between.
+`scripts/check_normalized_output_vs_head_pitch.py`, pooled over 17 sessions:
+
+```
+head angle bin      [-30,-9) [-9,-5) [-5,-2) [-2,+2) [+2,+5) [+5,+9) [+9,+30)
+pitch err vs pitch     +4.04   +3.56   +1.70   +0.01   +0.65   +2.70   +2.82
+yaw   err vs yaw       +6.02   +1.88   +0.44   +0.00   -0.45   -1.78   -4.25
+geometry requires      +0.08   -0.02   +0.00   -0.00   +0.00   +0.02   +0.14
+```
+
+Two distinct defects. Yaw is odd and close to linear (roughly -0.33 deg of
+gaze per degree of head yaw): a gain mismatch. **Pitch is even**: tilting up
+and tilting down both push the reported gaze up, by up to 4 deg. That is
+worth ~200 px on this display and is not removable by any purely linear
+correction -- fortunately both pose correctors already use a two-sided
+piecewise-linear basis.
+
+Per-leg medians separate rotation from motion: the translation legs move the
+head just as far and shift the network output by under 1.2 deg, against
++3.2/+2.6 deg for the tilt legs and -3.2/+3.8 deg for the turn legs. So this
+is head *rotation*, not motion blur or the head simply being off-centre.
+
+The even pitch response also explains the user's actual complaint better
+than anything else measured: sitting down at a slightly different head pitch
+than during calibration produces a persistent vertical offset in exactly the
+"significantly above or below" form reported, while a still head at the
+calibrated pose benchmarks fine.
+
+### Finding 4 — the appearance mapper leaks 2.6x more head pose, and selection never looks at that axis
+
+`scripts/check_family_head_motion_leak.py`, medians over 17 sessions:
+
+```
+family                   static  head-motion  after pose fix
+ray-affine                 43.7          133             118
+ray-local                  43.5          133             116
+ray-local-flex             43.7          133             114
+ray-local-dense            43.4          133             114
+ray-appearance-12          45.8          365             110
+ray-appearance-20          44.2          342              99
+```
+
+The appearance families re-learn a pose-dependent mapping through the
+512-value ResNet representation, which encodes head pose as well as gaze.
+Model selection scores only static holdout accuracy (plus, since
+2026-08-21, a shrinkage prior toward `ray-appearance-20`), so this axis is
+invisible to it -- and the shrinkage default was landing the app on the
+family with 2.6x the leak while the correction for that leak was switched
+off. The combination shipped for the last few sessions was the worst
+available one.
+
+Two follow-ups were tested and did **not** support changing the default:
+
+* `scripts/check_family_transfer_vs_head_pose.py` -- on the genuinely
+  independent 25-point benchmark (off-centre gaze, separate sitting)
+  `ray-appearance-20` is the *best* family, 71.1 px median against 82-84 px
+  for the geometric ones, despite a worse transfer ratio. The head-pose
+  shift between the two sittings is small (median 0.8 deg), so its extra
+  leakage does not get exercised there.
+* After the head-motion correction is applied, `ray-appearance-20` is also
+  the best on the head-motion axis (99 px against 114-118 px), because the
+  correction removes a leak that is large but highly reproducible.
+
+So the default stands, and Finding 2's fix is what makes it safe. Worth
+re-measuring if the shrinkage default is ever revisited.
+
+### Finding 5 — ray-level stabilization: relaxation tried, measured, reverted
+
+`PoseConsistentRayCorrector` corrects camera-space gaze angles as a function
+of head pose, which is where Finding 3 says the defect lives, and it should
+generalize across the screen in a way a screen-pixel offset fitted at the
+centre cannot. It is refused on every recent session.
+`scripts/check_ray_stabilization_gate.py` attributes that precisely: the two
+release ceilings (`_POSE_P95_LIMIT_PX` 180, `_POSE_STAGE_LIMIT_PX` 140) are
+applied to the candidate absolutely, so on the latest session a
+cross-validated reduction of the worst-stage leak from 321 px to 139 px was
+refused for exceeding 140 px -- which keeps the 321 px.
+
+Making the ceilings `max(limit, uncorrected)` admits the stage on the 7
+sessions with large leaks and cuts this stage's own centre-ray metric by
+50-70%. End-to-end replay (`scripts/check_full_stabilization_replay.py`)
+does not support it: over 17 sessions, median final head-direction error 137
+px with the stage against 142 px without, median static holdout 33.8 against
+34.1 px. Better on three sessions, worse on three, including one leaving 342
+px against 142 px without, because the screen-level refinement that runs
+afterwards then fails its own bidirectional gate. Reverted.
+
+**Caveat, recorded deliberately**: the pose stage only ever holds a centre
+target, so this comparison is measured exactly where the screen-space
+correction is fitted and therefore favours it. The ray-level correction is
+the one that should generalize to off-centre gaze, and no recorded data can
+measure that. This is "not demonstrated", not "disproved". Deciding it
+properly needs a capture protocol with deliberate head motion at *several*
+screen targets, which does not exist yet.
+
+Kept from that work: the gate clause is extracted as
+`pose_consistency.stabilization_is_safe` with four tests pinning both the
+absolute behaviour and the exact input the relative form would admit; and
+the stage gained a spatial safety check it never had -- it re-expresses
+every spatial sample through the corrected ray and refits the screen mapper,
+so it can move static accuracy freely, and only held-centre motion metrics
+were being consulted. `_stabilized_holdout_metrics` now replays that refit
+against the not-yet-consumed holdout under the same bounded tolerance the
+head-movement refinement already uses.
+
+### Verification
+
+383 tests pass (7 new: 3 for the confirmation semantics, 4 for the
+stabilization gate, 1 for the five-state pose-model serialization that a
+real session now actually produces). `ruff check`/`format` clean. All
+analysis is offline replay of recorded numeric runs; no live camera session
+has yet run against these changes.
+
+### Next
+
+1. Live verification of Finding 2 is the single highest-value next step: the
+   calibration report should now say head-movement refinement was applied,
+   with `pose_*_error_px` in the 50-150 px range instead of 200-400.
+2. A capture protocol with deliberate head motion at several screen targets
+   would settle Finding 5 and would also test whether the even pitch defect
+   of Finding 3 is gaze-independent (a fixed function of head pose) or
+   shrinkage-like (proportional to the distance from the training-set mean
+   gaze). Those two have different right answers for where the correction
+   belongs.
+3. Finding 3's yaw term is odd and nearly linear with a consistent
+   coefficient across all 17 sessions, which makes it a candidate for a
+   checkpoint-level constant like `face_angle_correction_gain` rather than a
+   per-session fit. Not attempted here: it cannot be separated from a
+   behavioural explanation (imperfect fixation during a head turn) with
+   held-centre data alone.
