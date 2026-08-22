@@ -98,6 +98,47 @@ def _observation_state(
     return np.asarray([values[name] for name in feature_names], dtype=np.float64)
 
 
+def stabilization_is_safe(
+    baseline: tuple[float, float, float],
+    candidate: tuple[float, float, float],
+    *,
+    required_gain: float,
+    regression_tolerance: float,
+    p95_limit_px: float,
+    stage_limit_px: float,
+) -> bool:
+    """Decide whether a fitted stabilization beats the uncorrected ray.
+
+    Both arguments are the leading `(median, p95, worst-stage)` of
+    `center_error_metrics`, the candidate measured on the pass it was *not*
+    fitted on.
+
+    `p95_limit_px`/`stage_limit_px` are release ceilings, applied as
+    `max(limit, baseline)`. Applying them absolutely rejected precisely the
+    sessions that needed stabilization most: a measured 321 px worst-stage
+    leak cut to 139 px was refused for still exceeding a 140 px ceiling,
+    which left the whole 321 px in place. A ceiling can keep a correction
+    from dragging an already-clean ray past the release bar; it cannot
+    sensibly demand that one step clear a bar the uncorrected ray misses by
+    more.
+    """
+    if not all(math.isfinite(value) for value in (*baseline, *candidate)):
+        return False
+
+    def score(metrics: tuple[float, float, float]) -> float:
+        return metrics[0] + 0.35 * metrics[1] + 0.20 * metrics[2]
+
+    return (
+        score(candidate) <= score(baseline) * (1.0 - required_gain)
+        and all(
+            candidate[index] <= baseline[index] * (1.0 + regression_tolerance) + 2.0
+            for index in range(3)
+        )
+        and candidate[1] <= max(p95_limit_px, baseline[1])
+        and candidate[2] <= max(stage_limit_px, baseline[2])
+    )
+
+
 class PoseConsistentRayCorrector:
     """Correct systematic head-pose leakage in camera-space gaze angles.
 

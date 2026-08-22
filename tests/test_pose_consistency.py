@@ -11,7 +11,10 @@ from eyetracker.calibration.session import CalibrationSample
 from eyetracker.config import ScreenConfig
 from eyetracker.gaze.geometry import gaze_angles_to_vector, gaze_vector_to_angles
 from eyetracker.gaze.models import GazePrediction, GazeRay
-from eyetracker.gaze.pose_consistency import PoseConsistentRayCorrector
+from eyetracker.gaze.pose_consistency import (
+    PoseConsistentRayCorrector,
+    stabilization_is_safe,
+)
 from eyetracker.screen.geometry import MonitorGeometry, euler_degrees_to_matrix
 from eyetracker.vision.geometry import normalize_vector
 from eyetracker.vision.models import FaceObservation, HeadPose
@@ -280,3 +283,67 @@ def test_pose_correction_updates_both_eye_directions_without_moving_origins() ->
     assert not np.allclose(result.left_eye_ray.direction, left_direction)
     assert not np.allclose(result.right_eye_ray.direction, right_direction)
     assert result.per_eye_source == "synthetic-binocular"
+
+
+def test_stabilization_accepts_a_large_improvement_that_still_misses_the_ceiling() -> None:
+    """The ceilings must not refuse the sessions that need the most help.
+
+    Measured on a real run: the uncorrected ray carried a 321 px worst-stage
+    and 366 px P95 pose leak, and the cross-validated correction cut those to
+    139 px and 184 px. Treating the ceilings as absolute rejected it for
+    still exceeding 140/180 px -- and rejecting means keeping the 321 px.
+    """
+    baseline = (62.0, 366.0, 321.0)
+    candidate = (66.0, 184.0, 139.0)
+
+    assert stabilization_is_safe(
+        baseline,
+        candidate,
+        required_gain=0.10,
+        regression_tolerance=0.05,
+        p95_limit_px=180.0,
+        stage_limit_px=140.0,
+    )
+
+
+def test_stabilization_still_refuses_to_push_a_clean_ray_past_the_ceiling() -> None:
+    """A ray already inside the release bar may not be dragged outside it."""
+    baseline = (39.0, 82.0, 44.0)
+    candidate = (30.0, 190.0, 150.0)
+
+    assert not stabilization_is_safe(
+        baseline,
+        candidate,
+        required_gain=0.10,
+        regression_tolerance=0.05,
+        p95_limit_px=180.0,
+        stage_limit_px=140.0,
+    )
+
+
+def test_stabilization_refuses_a_correction_that_regresses_any_metric() -> None:
+    baseline = (62.0, 366.0, 321.0)
+    regressed_median = (90.0, 150.0, 120.0)
+
+    assert not stabilization_is_safe(
+        baseline,
+        regressed_median,
+        required_gain=0.10,
+        regression_tolerance=0.05,
+        p95_limit_px=180.0,
+        stage_limit_px=140.0,
+    )
+
+
+def test_stabilization_requires_a_material_gain_not_merely_no_regression() -> None:
+    baseline = (60.0, 200.0, 150.0)
+    barely_better = (59.0, 198.0, 149.0)
+
+    assert not stabilization_is_safe(
+        baseline,
+        barely_better,
+        required_gain=0.10,
+        regression_tolerance=0.05,
+        p95_limit_px=180.0,
+        stage_limit_px=140.0,
+    )

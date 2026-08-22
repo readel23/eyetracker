@@ -85,7 +85,10 @@ from eyetracker.gaze.personal_selection import (
     RAW_REQUIRED_SCORE_GAIN,
     fit_personal_ray_candidates,
 )
-from eyetracker.gaze.pose_consistency import PoseConsistentRayCorrector
+from eyetracker.gaze.pose_consistency import (
+    PoseConsistentRayCorrector,
+    stabilization_is_safe,
+)
 from eyetracker.gaze.ray_corrector import ChainedRayCorrector, RayCorrector
 from eyetracker.screen.geometry import MonitorGeometry
 from eyetracker.screen.ray_intersection import intersect_gaze_ray_with_monitor
@@ -100,6 +103,14 @@ class CalibrationDialog(QDialog):
     # how inaccurate the physical ray may be before a 2D residual is allowed.
     _RAW_MEDIAN_LIMIT_PX = RAW_MEDIAN_LIMIT_PX
     _RAW_P95_LIMIT_PX = RAW_P95_LIMIT_PX
+    # Ceilings on how much pose-dependent spread the stabilized physical ray
+    # may still carry. They are applied as `max(limit, uncorrected value)`:
+    # they exist to stop a correction from dragging an already-clean ray past
+    # the release bar, never to demand that one step clear a bar the
+    # uncorrected ray misses by more. Absolute ceilings rejected exactly the
+    # sessions that needed stabilization most -- a measured 321 px worst-stage
+    # leak reduced to 139 px was refused for still exceeding 140 px, leaving
+    # the 321 px in place (docs/RESEARCH_LOG.md).
     _POSE_P95_LIMIT_PX = 180.0
     _POSE_STAGE_LIMIT_PX = 140.0
     _MODEL_REQUIRED_GAIN = 0.10
@@ -2217,24 +2228,20 @@ class CalibrationDialog(QDialog):
                     reverse,
                     use_preserved_raw=False,
                 )
-                cross_safe = True
-                for baseline, candidate in (
-                    (baseline_selection, forward_metrics),
-                    (baseline_training, reverse_metrics),
-                ):
-                    baseline_score = baseline[0] + 0.35 * baseline[1] + 0.20 * baseline[2]
-                    candidate_score = candidate[0] + 0.35 * candidate[1] + 0.20 * candidate[2]
-                    cross_safe = cross_safe and (
-                        candidate_score <= baseline_score * (1.0 - self._MODEL_REQUIRED_GAIN)
-                        and candidate[0]
-                        <= baseline[0] * (1.0 + self._MODEL_REGRESSION_TOLERANCE) + 2.0
-                        and candidate[1]
-                        <= baseline[1] * (1.0 + self._MODEL_REGRESSION_TOLERANCE) + 2.0
-                        and candidate[2]
-                        <= baseline[2] * (1.0 + self._MODEL_REGRESSION_TOLERANCE) + 2.0
-                        and candidate[1] <= self._POSE_P95_LIMIT_PX
-                        and candidate[2] <= self._POSE_STAGE_LIMIT_PX
+                cross_safe = all(
+                    stabilization_is_safe(
+                        baseline[:3],
+                        candidate[:3],
+                        required_gain=self._MODEL_REQUIRED_GAIN,
+                        regression_tolerance=self._MODEL_REGRESSION_TOLERANCE,
+                        p95_limit_px=self._POSE_P95_LIMIT_PX,
+                        stage_limit_px=self._POSE_STAGE_LIMIT_PX,
                     )
+                    for baseline, candidate in (
+                        (baseline_selection, forward_metrics),
+                        (baseline_training, reverse_metrics),
+                    )
+                )
                 if cross_safe:
                     score = max(forward_metrics[2], reverse_metrics[2]) + 0.35 * max(
                         forward_metrics[1], reverse_metrics[1]
