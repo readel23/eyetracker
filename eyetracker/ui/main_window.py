@@ -55,7 +55,12 @@ from eyetracker.recording.benchmark_history import BenchmarkHistoryStore
 from eyetracker.recording.csv_recorder import CsvRecorder
 from eyetracker.recording.heatmap import export_heatmap
 from eyetracker.recording.replay import ReplayTimeline, iter_recording
-from eyetracker.screen.geometry import CameraPlacement, MonitorGeometry
+from eyetracker.screen.geometry import (
+    CameraPlacement,
+    MonitorGeometry,
+    euler_degrees_to_matrix,
+    head_rotation_camera_to_monitor,
+)
 from eyetracker.screen.geometry_store import AutomaticGeometryStore, GeometryContext
 from eyetracker.screen.projector import ScreenProjector
 from eyetracker.tracking.tracker import Tracker
@@ -82,8 +87,9 @@ from eyetracker.ui.quality_dashboard import (
 )
 from eyetracker.ui.replay_dialog import ReplayDialog
 from eyetracker.vision.face_landmarks import MediaPipeFaceLandmarker
+from eyetracker.vision.geometry import rotation_matrix_to_euler_degrees
 from eyetracker.vision.head_pose import SolvePnPHeadPoseEstimator
-from eyetracker.vision.models import EyeObservation, VisionResult
+from eyetracker.vision.models import EyeObservation, HeadPose, VisionResult
 from eyetracker.vision.pipeline import VisionPipeline
 
 APP_STYLE = """
@@ -1810,6 +1816,29 @@ class MainWindow(QMainWindow):
         )
         dialog.exec()
 
+    def _screen_relative_head_angles(self, pose: HeadPose) -> tuple[float, float, float]:
+        """Return the head-angle readout in the frame the user judges it in.
+
+        solvePnP measures head orientation against the lens. With the camera
+        mounted below the panel and aimed at the face, an upright user reads
+        as a large constant pitch (-14.8 deg on the measured 168 mm mount),
+        which looks like a defect even though every internal consumer needs
+        exactly that camera-frame value. Only this readout is converted.
+        """
+        if not pose.confidence:
+            return pose.yaw, pose.pitch, pose.roll
+        try:
+            monitor = self._geometry_scene_monitor()
+        except (ValueError, RuntimeError):
+            return pose.yaw, pose.pitch, pose.roll
+        rotation = head_rotation_camera_to_monitor(
+            euler_degrees_to_matrix(
+                np.asarray([pose.yaw, pose.pitch, pose.roll], dtype=np.float64)
+            ),
+            monitor,
+        )
+        return rotation_matrix_to_euler_degrees(rotation)
+
     def _geometry_scene_monitor(self) -> MonitorGeometry:
         if self.tracker is not None and self.tracker.pipeline.screen_projector is not None:
             return self.tracker.pipeline.screen_projector.monitors[0]
@@ -2613,6 +2642,7 @@ class MainWindow(QMainWindow):
             self.tracker.pipeline.head_pose_estimator if self.tracker is not None else None
         )
         distance_is_metric = getattr(head_pose_estimator, "intrinsics", None) is not None
+        pose_yaw, pose_pitch, pose_roll = self._screen_relative_head_angles(pose)
         distance = (
             f"{' ' if distance_is_metric else '≈'}{pose.tz:0.0f} mm" if pose.confidence else "—"
         )
@@ -2620,18 +2650,18 @@ class MainWindow(QMainWindow):
         gaze_pitch = f"{gaze.pitch:+6.1f}°" if gaze else "     —"
         if self.language == "ru":
             self.pose_label.setText(
-                f"Голова ↔   {pose.yaw:+6.1f}°\n"
-                f"Голова ↕   {pose.pitch:+6.1f}°\n"
-                f"Наклон     {pose.roll:+6.1f}°\n"
+                f"Голова ↔   {pose_yaw:+6.1f}°\n"
+                f"Голова ↕   {pose_pitch:+6.1f}°\n"
+                f"Наклон     {pose_roll:+6.1f}°\n"
                 f"Взгляд ↔   {gaze_yaw}\n"
                 f"Взгляд ↕   {gaze_pitch}\n"
                 f"{'Дистанция' if distance_is_metric else 'Оценка дистанции'}  {distance}"
             )
         else:
             self.pose_label.setText(
-                f"Head yaw   {pose.yaw:+6.1f}°\n"
-                f"Head pitch {pose.pitch:+6.1f}°\n"
-                f"Head roll  {pose.roll:+6.1f}°\n"
+                f"Head yaw   {pose_yaw:+6.1f}°\n"
+                f"Head pitch {pose_pitch:+6.1f}°\n"
+                f"Head roll  {pose_roll:+6.1f}°\n"
                 f"Gaze yaw   {gaze_yaw}\n"
                 f"Gaze pitch {gaze_pitch}\n"
                 f"{'Distance' if distance_is_metric else 'Est. distance'}   {distance}"

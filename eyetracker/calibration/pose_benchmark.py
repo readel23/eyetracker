@@ -627,17 +627,15 @@ class PoseRobustnessSession:
         # instructed physical direction -- there is no way to tell a
         # correctly-signed backend convention from a user who moved the
         # wrong way during that specific leg. "right"/"down" independently
-        # confirm: their own raw excursion sign must be the *opposite* of
-        # the leg that locked the convention (that's what moving the
-        # opposite instructed direction means). If it instead matches,
-        # both legs measured the same physical direction and the convention
-        # cannot be trusted for this session.
-        self._yaw_convention_confirm_evidence: list[float] = []
-        self._pitch_convention_confirm_evidence: list[float] = []
-        self._last_yaw_confirm_delta: float | None = None
-        self._last_pitch_confirm_delta: float | None = None
-        self.yaw_convention_conflict = False
-        self.pitch_convention_conflict = False
+        # confirm: they must reach a real excursion whose raw sign is the
+        # *opposite* of the leg that locked the convention. Reaching it even
+        # once settles the axis permanently; only a leg that never reaches it
+        # while repeatedly sitting at the locked leg's own extreme means both
+        # legs measured the same physical direction.
+        self._yaw_confirm_expected_seen = False
+        self._pitch_confirm_expected_seen = False
+        self._yaw_confirm_contradicting_frames = 0
+        self._pitch_confirm_contradicting_frames = 0
         self._neutral_pose_noise_deg = np.asarray([0.5, 0.5], dtype=np.float64)
         self._neutral_translation_noise_mm = np.asarray([1.0, 1.0, 1.0], dtype=np.float64)
         self.reused_center_motion_count = self._reuse_center_motion_training(
@@ -801,25 +799,47 @@ class PoseRobustnessSession:
     def pass_key(self) -> str:
         return self.protocol_step.pass_key
 
-    # A false confirmation-conflict was observed on a real session
-    # (docs/RESEARCH_LOG.md) whose recorded (accepted) "right"/"down" frames
-    # were completely unambiguous end to end -- only explainable by a
-    # candidate frame `accepts()` was about to reject (still transitioning
-    # toward the target amplitude right after the settle window ended, not
-    # there yet) carrying a delta whose sign had not caught up with the
-    # user's actual motion. Gating confirmation evidence on `accepts()`'s own
-    # accept/reject decision was tried and reverted: canonical_yaw/pitch is
-    # itself computed from the (possibly wrong) locked convention, so a
-    # genuine same-direction mistake makes the transformed value fail the
-    # target-amplitude check by construction, making the confirmation check
-    # unreachable for the exact case it exists to catch -- trading a false
-    # positive for silently getting the user stuck on an unsatisfiable step
-    # instead. Requiring more consecutive matching samples (5, vs the lock's
-    # own 3) instead raises the bar enough that a brief run of transitional
-    # frames is unlikely to satisfy it, while sustained genuine confusion
-    # (which would produce many consecutive wrong-signed frames, not just a
-    # handful right at a step transition) still will.
-    _CONFIRM_CONSECUTIVE_SAMPLES = 5
+    @property
+    def yaw_convention_conflict(self) -> bool:
+        """True when "right" never turned opposite to what "left" measured."""
+        return (
+            not self._yaw_confirm_expected_seen
+            and self._yaw_confirm_contradicting_frames >= self._CONFLICT_CONTRADICTING_FRAMES
+        )
+
+    @property
+    def pitch_convention_conflict(self) -> bool:
+        """True when "down" never tilted opposite to what "up" measured."""
+        return (
+            not self._pitch_confirm_expected_seen
+            and self._pitch_confirm_contradicting_frames >= self._CONFLICT_CONTRADICTING_FRAMES
+        )
+
+    # Counting *consecutive wrong-signed frames* to detect a same-direction
+    # mistake cannot work here, no matter how high the threshold, because
+    # the confirming leg's own instruction asks for an oscillation: "Slowly
+    # turn left, right, left, then right once more" is presented once and
+    # spans both the "left" and the "right" legs. During the "right" leg the
+    # user therefore genuinely passes through -- and dwells at -- the left
+    # extreme, and the leg additionally *starts* with the head still parked
+    # where the previous leg left it (the intra-manoeuvre settle window is
+    # 0.20 s). Both produce long runs of frames carrying the locked leg's own
+    # sign on a completely correct session. Raising the run length from 3 to
+    # 5 samples (0.17 s at 30 Hz) did not fix that; measured sessions kept
+    # flagging a false conflict and thereby silently discarded the entire
+    # head-motion correction, which offline replay shows is worth roughly a
+    # 4x reduction of the worst head-turn error (docs/RESEARCH_LOG.md).
+    #
+    # What actually distinguishes the two cases is whether the confirming leg
+    # ever reaches the opposite excursion at all. A user following the
+    # instruction reaches it within the first seconds; a user who moved the
+    # same physical way twice never does (and cannot complete the leg, since
+    # `accepts()` gates on the canonical sign). So: reaching the expected
+    # excursion once settles the axis permanently, and a conflict is declared
+    # only from sustained evidence that the leg is sitting at the *locked*
+    # leg's extreme without ever having reached the opposite one. The flag is
+    # derived rather than latched, so a late genuine excursion clears it.
+    _CONFLICT_CONTRADICTING_FRAMES = 60
 
     def accepts(
         self,
@@ -861,25 +881,12 @@ class PoseRobustnessSession:
         if (
             self.step.key == "right"
             and self._yaw_convention != 0.0
-            and not self.yaw_convention_conflict
+            and abs(yaw_delta) >= yaw_detection
         ):
-            if abs(yaw_delta) >= yaw_detection and yaw_delta != self._last_yaw_confirm_delta:
-                self._last_yaw_confirm_delta = yaw_delta
-                self._yaw_convention_confirm_evidence.append(math.copysign(1.0, yaw_delta))
-                self._yaw_convention_confirm_evidence = self._yaw_convention_confirm_evidence[
-                    -self._CONFIRM_CONSECUTIVE_SAMPLES :
-                ]
-                if (
-                    len(self._yaw_convention_confirm_evidence)
-                    == self._CONFIRM_CONSECUTIVE_SAMPLES
-                    and len(set(self._yaw_convention_confirm_evidence)) == 1
-                    and self._yaw_convention_confirm_evidence[-1] == -self._yaw_convention
-                ):
-                    self.yaw_convention_conflict = True
+            if math.copysign(1.0, yaw_delta) == self._yaw_convention:
+                self._yaw_confirm_expected_seen = True
             else:
-                if abs(yaw_delta) < yaw_detection:
-                    self._yaw_convention_confirm_evidence.clear()
-                    self._last_yaw_confirm_delta = None
+                self._yaw_confirm_contradicting_frames += 1
         if self.step.key == "up" and self._pitch_convention == 0.0:
             if (
                 abs(pitch_delta) >= pitch_detection
@@ -900,28 +907,12 @@ class PoseRobustnessSession:
         if (
             self.step.key == "down"
             and self._pitch_convention != 0.0
-            and not self.pitch_convention_conflict
+            and abs(pitch_delta) >= pitch_detection
         ):
-            if (
-                abs(pitch_delta) >= pitch_detection
-                and pitch_delta != self._last_pitch_confirm_delta
-            ):
-                self._last_pitch_confirm_delta = pitch_delta
-                self._pitch_convention_confirm_evidence.append(math.copysign(1.0, pitch_delta))
-                self._pitch_convention_confirm_evidence = (
-                    self._pitch_convention_confirm_evidence[-self._CONFIRM_CONSECUTIVE_SAMPLES :]
-                )
-                if (
-                    len(self._pitch_convention_confirm_evidence)
-                    == self._CONFIRM_CONSECUTIVE_SAMPLES
-                    and len(set(self._pitch_convention_confirm_evidence)) == 1
-                    and self._pitch_convention_confirm_evidence[-1] == -self._pitch_convention
-                ):
-                    self.pitch_convention_conflict = True
+            if math.copysign(1.0, pitch_delta) == self._pitch_convention:
+                self._pitch_confirm_expected_seen = True
             else:
-                if abs(pitch_delta) < pitch_detection:
-                    self._pitch_convention_confirm_evidence.clear()
-                    self._last_pitch_confirm_delta = None
+                self._pitch_confirm_contradicting_frames += 1
         canonical_yaw = neutral_yaw + yaw_delta * (self._yaw_convention or 1.0)
         canonical_pitch = neutral_pitch + pitch_delta * (self._pitch_convention or 1.0)
         scaled_head_x = neutral_x + (head_x - neutral_x) * self._translation_scale

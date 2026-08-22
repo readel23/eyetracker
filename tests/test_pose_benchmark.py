@@ -307,7 +307,7 @@ def test_pose_tilt_learns_mirrored_pitch_convention_from_instructed_up() -> None
 
 
 def test_pose_tilt_flags_conflict_when_down_moves_the_same_way_as_up() -> None:
-    """"up" locks its sign convention trusting that the user actually tilted
+    """ "up" locks its sign convention trusting that the user actually tilted
     up; there is no way to tell a mirrored backend from a user who tilted
     down instead during that specific instruction. "down" cross-checks: its
     own excursion must be the opposite sign of whatever "up" measured. If
@@ -333,16 +333,11 @@ def test_pose_tilt_flags_conflict_when_down_moves_the_same_way_as_up() -> None:
     session.step_index = next(
         index for index, step in enumerate(session.steps) if step.pose.key == "down"
     )
-    # Same sign, same direction as "up" measured -- the user did not tilt
-    # the opposite way this time. 5 consecutive matches
-    # (_CONFIRM_CONSECUTIVE_SAMPLES), not 3: a real session showed 3 was low
-    # enough for a brief run of post-settle transitional frames to trip a
-    # false conflict on otherwise-unambiguous data (docs/RESEARCH_LOG.md).
-    session.accepts(2.0, 8.0)
-    session.accepts(2.0, 8.1)
-    session.accepts(2.0, 7.9)
-    session.accepts(2.0, 8.2)
-    session.accepts(2.0, 7.8)
+    # Same sign, same direction as "up" measured, sustained for the whole
+    # leg and never once reaching the opposite excursion -- the user did not
+    # tilt the opposite way this time.
+    for _ in range(PoseRobustnessSession._CONFLICT_CONTRADICTING_FRAMES):
+        session.accepts(2.0, 8.0)
 
     assert session.pitch_convention_conflict
 
@@ -363,13 +358,71 @@ def test_pose_turn_flags_conflict_when_right_moves_the_same_way_as_left() -> Non
     session.step_index = next(
         index for index, step in enumerate(session.steps) if step.pose.key == "right"
     )
-    session.accepts(12.0, -1.0)
-    session.accepts(12.1, -1.0)
-    session.accepts(11.9, -1.0)
-    session.accepts(12.2, -1.0)
-    session.accepts(11.8, -1.0)
+    for _ in range(PoseRobustnessSession._CONFLICT_CONTRADICTING_FRAMES):
+        session.accepts(12.0, -1.0)
 
     assert session.yaw_convention_conflict
+
+
+def test_confirming_leg_that_reaches_the_opposite_turn_never_conflicts() -> None:
+    """The instruction spanning both yaw legs asks for an oscillation.
+
+    "Slowly turn left, right, left, then right once more" is shown once and
+    covers the "left" and "right" legs together, and the intra-manoeuvre
+    settle window is only 0.20 s. So the "right" leg genuinely begins with
+    the head still parked left and genuinely returns left mid-leg. Neither
+    may be read as the user having moved the same physical way twice: a leg
+    that does reach the opposite turn has confirmed the convention, however
+    many locked-side frames surround it.
+    """
+    session = PoseRobustnessSession(MonitorGeometry.from_config(ScreenConfig()), settle_seconds=0.0)
+    session.neutral_pose = (2.0, -1.0)
+    session.neutral_translation = (0.0, 0.0, 600.0)
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "left"
+    )
+    for yaw in (12.0, 12.1, 11.9):
+        session.accepts(yaw, -1.0)
+    assert session._yaw_convention == -1.0
+
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "right"
+    )
+    # Still parked at the left extreme right after the 0.20 s settle window.
+    for _ in range(20):
+        session.accepts(12.0, -1.0)
+    # Reaches the instructed right turn.
+    for _ in range(10):
+        session.accepts(-8.0, -1.0)
+    # Swings back left again, as the same instruction asked.
+    for _ in range(3 * PoseRobustnessSession._CONFLICT_CONTRADICTING_FRAMES):
+        session.accepts(12.0, -1.0)
+
+    assert not session.yaw_convention_conflict
+
+
+def test_confirming_tilt_that_reaches_the_opposite_direction_never_conflicts() -> None:
+    session = PoseRobustnessSession(MonitorGeometry.from_config(ScreenConfig()), settle_seconds=0.0)
+    session.neutral_pose = (2.0, -1.0)
+    session.neutral_translation = (0.0, 0.0, 600.0)
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "up"
+    )
+    for pitch in (8.0, 8.1, 7.9):
+        session.accepts(2.0, pitch)
+    assert session._pitch_convention == -1.0
+
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "down"
+    )
+    for _ in range(20):
+        session.accepts(2.0, 8.0)
+    for _ in range(10):
+        session.accepts(2.0, -10.0)
+    for _ in range(3 * PoseRobustnessSession._CONFLICT_CONTRADICTING_FRAMES):
+        session.accepts(2.0, 8.0)
+
+    assert not session.pitch_convention_conflict
 
 
 def test_pose_turn_reports_exact_reason_when_a_frame_is_rejected() -> None:
