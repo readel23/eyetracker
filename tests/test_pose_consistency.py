@@ -285,24 +285,35 @@ def test_pose_correction_updates_both_eye_directions_without_moving_origins() ->
     assert result.per_eye_source == "synthetic-binocular"
 
 
-def test_stabilization_accepts_a_large_improvement_that_still_misses_the_ceiling() -> None:
-    """The ceilings must not refuse the sessions that need the most help.
+def test_stabilization_ceilings_are_absolute_and_refuse_a_large_improvement() -> None:
+    """Pins the behaviour that keeps this stage off on high-leak sessions.
 
     Measured on a real run: the uncorrected ray carried a 321 px worst-stage
     and 366 px P95 pose leak, and the cross-validated correction cut those to
-    139 px and 184 px. Treating the ceilings as absolute rejected it for
-    still exceeding 140/180 px -- and rejecting means keeping the 321 px.
+    139 px and 184 px -- still outside the 140/180 px ceilings, so it is
+    refused and the 321 px stays. Making the ceilings relative to the
+    uncorrected ray does admit it, and was reverted because end-to-end replay
+    showed no net benefit (docs/RESEARCH_LOG.md). This test exists so that
+    trade is a deliberate, visible choice rather than an accident.
     """
     baseline = (62.0, 366.0, 321.0)
     candidate = (66.0, 184.0, 139.0)
 
-    assert stabilization_is_safe(
+    assert not stabilization_is_safe(
         baseline,
         candidate,
         required_gain=0.10,
         regression_tolerance=0.05,
         p95_limit_px=180.0,
         stage_limit_px=140.0,
+    )
+    assert stabilization_is_safe(
+        baseline,
+        candidate,
+        required_gain=0.10,
+        regression_tolerance=0.05,
+        p95_limit_px=max(180.0, baseline[1]),
+        stage_limit_px=max(140.0, baseline[2]),
     )
 
 

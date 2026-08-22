@@ -104,13 +104,10 @@ class CalibrationDialog(QDialog):
     _RAW_MEDIAN_LIMIT_PX = RAW_MEDIAN_LIMIT_PX
     _RAW_P95_LIMIT_PX = RAW_P95_LIMIT_PX
     # Ceilings on how much pose-dependent spread the stabilized physical ray
-    # may still carry. They are applied as `max(limit, uncorrected value)`:
-    # they exist to stop a correction from dragging an already-clean ray past
-    # the release bar, never to demand that one step clear a bar the
-    # uncorrected ray misses by more. Absolute ceilings rejected exactly the
-    # sessions that needed stabilization most -- a measured 321 px worst-stage
-    # leak reduced to 139 px was refused for still exceeding 140 px, leaving
-    # the 321 px in place (docs/RESEARCH_LOG.md).
+    # may still carry. They currently refuse this stage on every recorded
+    # session; making them relative to the uncorrected ray admits it but does
+    # not improve the end-to-end result (docs/RESEARCH_LOG.md,
+    # scripts/check_full_stabilization_replay.py).
     _POSE_P95_LIMIT_PX = 180.0
     _POSE_STAGE_LIMIT_PX = 140.0
     _MODEL_REQUIRED_GAIN = 0.10
@@ -2015,6 +2012,48 @@ class CalibrationDialog(QDialog):
                 frame.sample for frame in self.pose_benchmark.training_frames
             ]
 
+    def _stabilized_holdout_metrics(self, corrector: RayCorrector) -> CalibrationMetrics | None:
+        """Score the untouched spatial holdout as if `corrector` were applied.
+
+        `_decide_ray_stabilization` judges a candidate only on how much
+        pose-dependent spread it removes from the held-centre motion frames.
+        That says nothing about ordinary static accuracy, which the stage can
+        move because every spatial sample is re-expressed through the
+        corrected ray and the screen mapper is refitted on the result.
+        Replaying that refit here, against the holdout the mapper has not yet
+        consumed, makes the trade visible before it is committed.
+
+        Returns None when there is nothing independent left to measure
+        against, in which case the caller keeps the motion-only decision.
+        """
+        if self.validation is None or self._consumed_validation_samples:
+            return None
+
+        def corrected(sample):
+            features, origin, direction = self._correct_sample_features(
+                sample.features, sample.gaze_origin, sample.gaze_direction, corrector
+            )
+            return replace(sample, features=features, gaze_origin=origin, gaze_direction=direction)
+
+        spatial = [corrected(sample) for sample in self.spatial_samples]
+        holdout = [corrected(sample) for sample in self.validation.geometry_samples]
+        if len(spatial) < 20 or len(holdout) < 15:
+            return None
+        candidates = stabilized_screen_factories()
+        name = (
+            self._selected_model_name if self._selected_model_name in candidates else "ray-affine"
+        )
+        features, targets, weights = stack_training_data(spatial)
+        model = candidates[name]()
+        try:
+            model.fit(features, targets, weights)
+            observations = observations_for_model(holdout, model)
+        except (ValueError, RuntimeError, np.linalg.LinAlgError):
+            return None
+        if len(observations) < 5:
+            return None
+        return calculate_validation_metrics(observations, self.monitor, spatial)
+
     def _reselect_screen_model_after_ray_update(self) -> None:
         """Select the 2D mapper again after its physical inputs have changed."""
         assert self.validation is not None
@@ -2281,6 +2320,25 @@ class CalibrationDialog(QDialog):
                 > max(forward_selection[1], reverse_training[1]) * 1.10
             ):
                 raise ValueError("combined ray correction failed the cross-pass bound")
+            spatial_candidate = self._stabilized_holdout_metrics(combined)
+            if spatial_candidate is not None and self._validation_metrics is not None:
+                # Same shape and tolerance as the head-movement refinement's
+                # own spatial guard (`should_accept_pose_refinement`): a
+                # robustness gain may cost a small, bounded amount of static
+                # accuracy, never an unbounded one.
+                baseline_score = (
+                    self._validation_metrics.median_error_px
+                    + 0.25 * self._validation_metrics.p95_error_px
+                )
+                candidate_score = (
+                    spatial_candidate.median_error_px + 0.25 * spatial_candidate.p95_error_px
+                )
+                if (
+                    not math.isfinite(candidate_score)
+                    or candidate_score > max(baseline_score * 1.07, baseline_score + 8.0)
+                    or spatial_candidate.p95_error_px > self._validation_metrics.p95_error_px * 1.05
+                ):
+                    raise ValueError("ray stabilization regressed the spatial holdout")
             self._apply_ray_corrector_to_captured_data(combined)
             stages: tuple[RayCorrector, ...] = (
                 (self._personal_ray_corrector, combined)

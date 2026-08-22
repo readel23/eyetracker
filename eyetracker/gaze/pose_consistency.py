@@ -113,14 +113,18 @@ def stabilization_is_safe(
     `center_error_metrics`, the candidate measured on the pass it was *not*
     fitted on.
 
-    `p95_limit_px`/`stage_limit_px` are release ceilings, applied as
-    `max(limit, baseline)`. Applying them absolutely rejected precisely the
-    sessions that needed stabilization most: a measured 321 px worst-stage
-    leak cut to 139 px was refused for still exceeding a 140 px ceiling,
-    which left the whole 321 px in place. A ceiling can keep a correction
-    from dragging an already-clean ray past the release bar; it cannot
-    sensibly demand that one step clear a bar the uncorrected ray misses by
-    more.
+    `p95_limit_px`/`stage_limit_px` are absolute release ceilings, and they
+    are the reason this stage is refused on every recently recorded session:
+    a measured 321 px worst-stage leak cut to 139 px still exceeded a 140 px
+    ceiling. Relaxing them to `max(limit, baseline)` was tried and reverted
+    (docs/RESEARCH_LOG.md). It does admit the stage on the high-leak
+    sessions and does cut this stage's own centre-ray metric by 50-70%, but
+    end-to-end replay showed no net benefit -- the screen-level head-pose
+    refinement that runs afterwards ends up rejected or shrunk, and on one
+    session the final head-direction error was 342 px with the stage against
+    142 px without it. Note the comparison metric is measured at the screen
+    centre, where the screen-level correction is fitted and therefore
+    favoured, so this is "not demonstrated", not "disproved".
     """
     if not all(math.isfinite(value) for value in (*baseline, *candidate)):
         return False
@@ -134,8 +138,8 @@ def stabilization_is_safe(
             candidate[index] <= baseline[index] * (1.0 + regression_tolerance) + 2.0
             for index in range(3)
         )
-        and candidate[1] <= max(p95_limit_px, baseline[1])
-        and candidate[2] <= max(stage_limit_px, baseline[2])
+        and candidate[1] <= p95_limit_px
+        and candidate[2] <= stage_limit_px
     )
 
 
