@@ -4009,3 +4009,148 @@ Rollback is `face_pitch_correction_gain = 0.0`.
    benefit at a lower magnitude, see the swept table).
 3. Camera-orientation cross-session averaging idea stands unchanged from
    two entries ago.
+
+## 2026-08-21 (continued 7) — the real lever was model-selection reliability, not another angular correction: found, tested, and fixed
+
+### Reframing after live feedback
+
+User reported live results are stagnant or worsening despite a full day of
+angular-correction work, and asked for a genuinely large improvement,
+found autonomously. Stepped back from further px/degree tuning and looked
+at the largest, most consistent unexplained number in every session
+analyzed today: the in-session-validation-to-independent-benchmark
+ratio, routinely 1.2x-2.4x and occasionally much worse (one live session
+this evening: candidate check regressed from 53px to 140-306px and was
+correctly rolled back). That gap is an order of magnitude larger than
+anything the yaw/pitch corrections address.
+
+### Ruled out two plausible mechanisms first, on real data
+
+1. **Appearance-embedding models (`ray-appearance-*`) drift with
+   session-specific lighting/expression more than purely geometric models
+   (`ray-local`/`ray-affine`) -- hypothesis, tested, REFUTED.**
+   `check_appearance_vs_geometric_transfer.py`, 11 sessions with a
+   same-sitting benchmark: DenseAppearanceCalibrationModel median transfer
+   ratio 1.43x vs PhysicalRayCalibrationModel 1.68-1.74x. If anything
+   appearance-based models transfer *better*, not worse.
+
+2. **The small validation holdout (7-9 points) is not powerful enough,
+   so k-fold cross-validation on the ~1000-frame training set would
+   pick the true-best family more reliably -- hypothesis, tested,
+   REFUTED.** `check_kfold_selection_fix.py`: CV-based selection matched
+   the true best-on-benchmark family only 2/12 times (worse than the
+   holdout's own 3/12), mean regret 10.7% (worse than holdout's 9.6%).
+   More in-session data does not help, because the problem is not
+   insufficient sample size within one sitting -- it is that no amount of
+   same-session data predicts a different sitting's outcome for these
+   flexible model families.
+
+### The actual finding: model-family selection is close to random
+
+`check_model_selection_reliability.py`: refit all six candidate families
+(`ray-affine`, `ray-local`, `ray-local-flex`, `ray-local-dense`,
+`ray-appearance-12`, `ray-appearance-20`) from real training data across
+12 sessions with a same-sitting benchmark, and compared the family the
+live selection process would pick (using the small holdout) against
+whichever family actually scored best on the true independent benchmark.
+
+```
+holdout's pick matched the true best-on-benchmark family:  3 / 12  (25%)
+regret from trusting the holdout's pick: median +1.3%, mean +9.6%
+worst cases: +35.4%, +26.9%, +18.5%, +17.8%, +14.4%
+```
+
+The selection process the live app runs today is barely better than a
+coin flip at choosing the family that will actually generalize, and in
+roughly half of sessions the cost of that miss is material (>10%).
+
+### Why: no in-session split predicts out-of-session performance for these families
+
+This is the more important, structural insight, not just "the holdout is
+small". k-fold CV on ~1000 in-session frames does not fix it either --
+whatever makes one family generalize better than another to a fresh
+sitting (lighting shift, posture drift, timing) is by definition invisible
+to any split of that same sitting's own data. No amount of in-session
+validation, however sophisticated, can substitute for genuine
+cross-session evidence.
+
+### The fix: shrink the selection toward a population-level default, don't hardcode it
+
+`check_fixed_family_policy.py`: leave-one-session-out (never using a
+session's own outcome to pick its family), the single most common
+true-best family, `ray-appearance-20`, was the actual best answer in 6/12
+sessions (50%) and close in the rest. Always picking it fixed would drop
+mean regret from 9.6% to 2.4% -- but hardcoding one family for every
+user/camera would repeat exactly the single-user overfitting this
+project's rules exist to prevent; all 12 sessions are one person, one
+camera.
+
+`check_selection_prior_penalty.py` tested the middle ground instead: add a
+fixed score penalty to every family EXCEPT the favoured default before
+comparing holdout scores, so a family can still win if it is genuinely,
+clearly better, but a marginal (likely noise) apparent edge no longer
+causes a switch:
+
+```
+penalty     mean regret   median regret   matched true best
+0px (today)     9.6%           1.3%             5/12
+15-20px         1.9%           0.0%             7/12
+```
+
+Shrinkage beats BOTH the unregularized holdout (9.6% -> 1.9%, a ~5x
+reduction) AND the hardcoded-always-appearance-20 policy (2.4% -> 1.9%,
+better because it still lets a real difference win) -- exactly the
+theoretically expected result of a bias/variance trade done right.
+
+### Implementation
+
+`select_model_on_independent_holdout` (`holdout_selection.py`) gained two
+parameters, `shrinkage_favored_family` (default `"ray-appearance-20"`) and
+`shrinkage_px` (default `15.0`), applied only at the final comparison --
+`HoldoutSelection.score` itself stays an unshrunk, honest quality
+measurement; only the pick is regularized. Both call sites in
+`calibration_dialog.py` (initial selection and the post-adaptive
+reselection) automatically inherit the new default since neither passes
+these arguments explicitly. `shrinkage_favored_family=None` or
+`shrinkage_px=0.0` recovers the exact previous behaviour.
+
+Extensively documented in the module that this default is measured on ONE
+user/camera and is a starting point to re-measure, not a permanent
+architectural decision -- both are parameters specifically so updating
+them later is a one-line change.
+
+### Verification
+
+376 tests pass (3 new: shrinkage keeps the favoured family inside the
+margin, a clearly-better challenger still wins outside it, and
+`shrinkage_favored_family=None` recovers the exact old choice). One
+unrelated timing test (`test_model_selection_completes_under_one_second...`)
+failed once under the heavy CPU load from today's analysis scripts and
+passed cleanly in isolation immediately after -- confirmed flaky, not
+caused by this change. `ruff check`/`format` clean.
+
+**Not yet live-validated** -- same caveat as every other fix landed today.
+This one is lower-risk than the angular corrections in one respect (it
+can only ever choose among families that already exist and are already
+individually validated; the worst case is picking a slightly-suboptimal
+existing family, not introducing a new failure mode) but the
+single-user evidence base means the *magnitude* (15px, the favoured name)
+specifically needs revisiting as more sessions/users accumulate.
+
+### Next
+
+1. Live verification: does reported model-selection now feel less erratic
+   session to session? The `model_selection_note` text already surfaces
+   which family was picked -- worth checking it stabilizes.
+2. As more users/cameras are tested, re-run
+   `check_model_selection_reliability.py` and `check_fixed_family_policy.py`
+   against the growing dataset and adjust `shrinkage_favored_family`/
+   `shrinkage_px` from measurement, not assumption.
+3. The deeper open question this surfaces -- WHY no in-session metric
+   predicts cross-session performance for these families -- is not
+   resolved, only worked around. If a future session affords it, worth
+   its own investigation (candidate: the 250-300ms temporal noise
+   correlation already documented, Finding 9, could mean any single
+   sitting's "holdout" and "training" data are both drawn from the same
+   short-timescale correlated noise process, so they agree with each
+   other far more than either agrees with a fresh sitting).

@@ -91,6 +91,32 @@ def _raw_projection_stability_p90(
     return float(np.median(target_values)) if target_values else float("inf")
 
 
+# Shrinkage toward a currently-favoured default family, applied only at
+# the final comparison (never to the stored HoldoutSelection.score, which
+# stays a pure quality measurement). Evidence: replaying 12 real sessions
+# with a same-sitting independent benchmark, the unregularized holdout
+# pick matched the true best-on-benchmark family only 3/12 times (25%),
+# mean regret +9.6% (worst case +35%) -- the 7-9 point holdout is simply
+# too small to reliably tell close candidates apart, so it often switches
+# on noise. A fixed shrinkage penalty added to every OTHER family's score
+# before comparing (so a genuinely, clearly better family can still win)
+# cut mean regret to +1.9% at 10-20px and raised the match rate to 7/12 --
+# better than either the raw holdout (above) or hardcoding one family
+# outright (6/12, +2.4%), because it still lets a large true difference
+# win. "ray-appearance-20" was the empirical favourite in that data (true
+# best in 6/12 sessions, low regret in the rest). See
+# docs/RESEARCH_LOG.md, 2026-08-21.
+#
+# This evidence is from ONE user on ONE camera. Per this project's own
+# rule against overfitting to a single user/camera, treat the family name
+# and magnitude here as a starting default to re-measure as more
+# users/cameras are exercised, not a permanent architectural choice --
+# both are parameters specifically so a future evidence-based change is a
+# one-line edit, not a rewrite.
+_DEFAULT_SHRINKAGE_FAVORED_FAMILY = "ray-appearance-20"
+_DEFAULT_SHRINKAGE_PX = 15.0
+
+
 def select_model_on_independent_holdout(
     samples: Sequence[CalibrationSample],
     validation_samples: list[GeometryValidationSample],
@@ -98,6 +124,8 @@ def select_model_on_independent_holdout(
     *,
     factories: Mapping[str, Callable[[], CalibrationModel]] | None = None,
     comparisons: Sequence[ModelComparison] = (),
+    shrinkage_favored_family: str | None = _DEFAULT_SHRINKAGE_FAVORED_FAMILY,
+    shrinkage_px: float = _DEFAULT_SHRINKAGE_PX,
 ) -> HoldoutSelection:
     """Choose the model family on targets untouched by model fitting.
 
@@ -106,6 +134,12 @@ def select_model_on_independent_holdout(
     seven-point validation stage already supplies a clean, independent model
     selection set. Only after this choice may its worst points be used for
     adaptive refinement; reporting happens later on a separate final pass.
+
+    `shrinkage_favored_family`/`shrinkage_px` regularize that choice toward
+    a family known to generalize well rather than trusting the small
+    holdout unconditionally -- see the module-level comment above for the
+    evidence. Pass `shrinkage_favored_family=None` (or `shrinkage_px=0.0`)
+    to recover the previous, unregularized behaviour.
     """
     features, targets, weights = stack_training_data(samples)
     candidates = MODEL_FACTORIES if factories is None else factories
@@ -142,11 +176,17 @@ def select_model_on_independent_holdout(
     stability_limit = max(raw_stability * 1.35, raw_stability + 15.0)
     stable_results = [result for result in results if result.stability_p90_px <= stability_limit]
     eligible = stable_results or results
-    return min(
-        eligible,
-        key=lambda result: (
-            result.score,
+
+    def comparison_key(result: HoldoutSelection) -> tuple[float, float, float]:
+        penalty = (
+            0.0
+            if shrinkage_favored_family is None or result.name == shrinkage_favored_family
+            else shrinkage_px
+        )
+        return (
+            result.score + penalty,
             result.metrics.p95_error_px,
             result.metrics.median_error_px,
-        ),
-    )
+        )
+
+    return min(eligible, key=comparison_key)
