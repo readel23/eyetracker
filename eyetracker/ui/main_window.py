@@ -1566,6 +1566,7 @@ class MainWindow(QMainWindow):
             auto_camera_aim=self.automatic_geometry.isChecked(),
             metric_intrinsics_available=getattr(self, "_camera_intrinsics", None) is not None,
             camera_index=int(self.camera_combo.currentData()),
+            camera_calibration_store=self.camera_calibration_store,
             physical_camera_anchor_mm=(
                 None
                 if self.automatic_geometry.isChecked() or self._active_geometry_context is None

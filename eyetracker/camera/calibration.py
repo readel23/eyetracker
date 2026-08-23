@@ -4,7 +4,7 @@ import hashlib
 import json
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -209,6 +209,95 @@ class CameraCalibrationStore:
             ),
         )
         return closest.scaled(width, height)
+
+    # A lens does not change between calibrations, but the automatic
+    # face-pinhole solver re-estimates it from scratch every time and, on 24
+    # recorded sessions of one fixed camera, returned focal lengths spanning
+    # 1375-1790 px -- a 26% spread that scales the whole metric geometry, and
+    # that the reported eye distance tracks almost exactly. Reprojecting each
+    # session's own observations with the median from the *other* sessions
+    # costs only 2.1% more error than its own bespoke fit
+    # (scripts/check_focal_stability.py), so that spread is estimation noise
+    # and pooling removes it for free.
+    #
+    # Short, so a genuinely changed lens or camera migrates the median within
+    # a few calibrations instead of being outvoted forever.
+    _AUTOMATIC_HISTORY_LENGTH = 9
+
+    def record_automatic_estimate(self, intrinsics: CameraIntrinsics) -> None:
+        """Append one accepted automatic estimate to this camera's history."""
+        payload = self._read_payload()
+        history = payload.setdefault("automatic_history", {})
+        if not isinstance(history, dict):
+            history = {}
+            payload["automatic_history"] = history
+        key = self._key(
+            intrinsics.camera_index, intrinsics.calibration_width, intrinsics.calibration_height
+        )
+        entries = history.get(key)
+        entries = entries if isinstance(entries, list) else []
+        entries.append(
+            {
+                "fx": float(intrinsics.matrix[0, 0]),
+                "fy": float(intrinsics.matrix[1, 1]),
+                "recorded_at": datetime.now(UTC).isoformat(),
+            }
+        )
+        history[key] = entries[-self._AUTOMATIC_HISTORY_LENGTH :]
+        payload["version"] = 1
+        payload["updated_at"] = datetime.now(UTC).isoformat()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
+        temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        temporary.replace(self.path)
+
+    def pooled_automatic(self, intrinsics: CameraIntrinsics) -> CameraIntrinsics:
+        """Return `intrinsics` with its focal length replaced by the pooled one.
+
+        The principal point is already constrained to the image centre and the
+        fx/fy ratio is stable across sessions (1.038-1.062 measured), so only
+        the overall focal scale is pooled; the ratio comes from this session,
+        which keeps a per-user face-shape effect where it belongs.
+        """
+        payload = self._read_payload()
+        history = payload.get("automatic_history")
+        if not isinstance(history, dict):
+            return intrinsics
+        key = self._key(
+            intrinsics.camera_index, intrinsics.calibration_width, intrinsics.calibration_height
+        )
+        entries = history.get(key)
+        if not isinstance(entries, list) or len(entries) < 3:
+            return intrinsics
+        focals = [
+            float(entry["fx"])
+            for entry in entries
+            if isinstance(entry, dict) and math.isfinite(float(entry.get("fx", math.nan)))
+        ]
+        if len(focals) < 3:
+            return intrinsics
+        pooled = float(np.median(focals))
+        own = float(intrinsics.matrix[0, 0])
+        if not math.isfinite(pooled) or pooled <= 0.0 or not math.isfinite(own) or own <= 0.0:
+            return intrinsics
+        matrix = intrinsics.matrix.copy()
+        matrix[0, 0] = pooled
+        matrix[1, 1] = intrinsics.matrix[1, 1] * pooled / own
+        return replace(intrinsics, matrix=matrix)
+
+    def automatic_history_length(self, intrinsics: CameraIntrinsics) -> int:
+        payload = self._read_payload()
+        history = payload.get("automatic_history")
+        if not isinstance(history, dict):
+            return 0
+        entries = history.get(
+            self._key(
+                intrinsics.camera_index,
+                intrinsics.calibration_width,
+                intrinsics.calibration_height,
+            )
+        )
+        return len(entries) if isinstance(entries, list) else 0
 
     @staticmethod
     def _key(camera_index: int, width: int, height: int) -> str:

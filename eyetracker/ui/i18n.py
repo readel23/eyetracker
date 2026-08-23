@@ -392,6 +392,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "Face center. Move closer, farther, closer, then farther again without tilting.": "Смотрите в центр. Придвиньтесь, отодвиньтесь, придвиньтесь и ещё раз отодвиньтесь, не наклоняя голову.",
         "tip farther without turning": "наклоняйте сильнее, не поворачивая голову",
         "Head-tilt robustness": "Устойчивость к наклону головы",
+        "Focal length pooled across this camera": "Фокусное расстояние усреднено по этой камере",
+        "accepted estimates": "принятых измерений",
         "tilt left": "наклон влево",
         "tilt right": "наклон вправо",
         "Head-movement refinement skipped because too few reliable frames were captured.": "Уточнение при движении головы пропущено: получено слишком мало надёжных кадров.",

@@ -76,6 +76,7 @@ from eyetracker.calibration.validation import (
     observations_for_model,
     paired_holdout_error_changes,
 )
+from eyetracker.camera.calibration import CameraCalibrationStore
 from eyetracker.gaze.geometry import gaze_vector_to_angles
 from eyetracker.gaze.models import GazeRay
 from eyetracker.gaze.personal_selection import (
@@ -131,6 +132,7 @@ class CalibrationDialog(QDialog):
         metric_intrinsics_available: bool = False,
         camera_index: int = 0,
         physical_camera_anchor_mm: np.ndarray | None = None,
+        camera_calibration_store: CameraCalibrationStore | None = None,
     ) -> None:
         super().__init__(parent)
         self.language = language
@@ -143,6 +145,7 @@ class CalibrationDialog(QDialog):
         if anchor is not None and (anchor.shape != (3,) or not np.all(np.isfinite(anchor))):
             raise ValueError("physical camera anchor must contain finite XYZ millimeters")
         self.physical_camera_anchor_mm = None if anchor is None else anchor.copy()
+        self.camera_calibration_store = camera_calibration_store or CameraCalibrationStore()
         self.monitor = replace(
             monitor,
             camera_offset_mm=(monitor.camera_offset_mm if anchor is None else anchor),
@@ -736,6 +739,17 @@ class CalibrationDialog(QDialog):
                 self.intrinsics_session.observations,
                 self.camera_index,
             )
+            # The lens is the same every calibration; the solver's answer is
+            # not. Pool this camera's accepted estimates so a quantity that
+            # scales the whole metric geometry stops moving 26% between
+            # sittings (docs/RESEARCH_LOG.md).
+            pooled = estimate.intrinsics
+            try:
+                self.camera_calibration_store.record_automatic_estimate(estimate.intrinsics)
+                pooled = self.camera_calibration_store.pooled_automatic(estimate.intrinsics)
+            except (OSError, ValueError, KeyError, TypeError):
+                pooled = estimate.intrinsics
+            estimate = replace(estimate, intrinsics=pooled)
             self.tracker.pipeline.set_camera_intrinsics(estimate.intrinsics)
         except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
             self.automatic_intrinsics_estimate = None
@@ -757,9 +771,20 @@ class CalibrationDialog(QDialog):
                 f"split focal {estimate.split_focal_difference_relative:.1%}, "
                 f"principal uncertainty {estimate.principal_point_uncertainty_px:.1f} px, "
                 f"confidence {estimate.confidence:.2f}. "
+                f"{self._pooled_focal_note(estimate.intrinsics)}"
                 f"{self._tr('Lens distortion was not observable from the central face and remains explicitly zero.')}"
             )
         self._continue_after_intrinsics()
+
+    def _pooled_focal_note(self, intrinsics) -> str:
+        """Say when the reported focal length came from more than this sitting."""
+        history = self.camera_calibration_store.automatic_history_length(intrinsics)
+        if history < 3:
+            return ""
+        return (
+            f"{self._tr('Focal length pooled across this camera')}: "
+            f"{history} {self._tr('accepted estimates')}. "
+        )
 
     def _finish_physical_foundation(self) -> None:
         try:
