@@ -5183,3 +5183,121 @@ clean; UI smoke-tested offscreen.
 2. Everything cheap on the head-motion side has now been tried. What
    remains untested is the image-level question the numeric runs cannot
    reach, and the dataset capture that would answer it now works.
+
+## 2026-08-23 (continued 5) — the pose correction is finished; the error is upstream
+
+### Context
+
+Entry 4 ended by saying the benchmark could not resolve the 5-15 px effects
+being chased. This round stopped chasing them and asked a different
+question: how much is there to find at all.
+
+### Finding 26 — the held-out test has full power, and it hits a floor
+
+Every conclusion since Finding 24 rests on one procedure: fit a pose
+correction on half the head-following run's targets, score it on the other
+half. That procedure had said no to everything, which is also what a test
+with no power looks like. So it was calibrated by injecting a synthetic
+pose-linear error of known size and asking it to repair the damage
+(`scripts/check_holdout_power.py`):
+
+```
+injected px/deg   damaged   repaired
+            0.0     105.1       66.0
+            5.0     128.4       66.0
+           10.0     156.6       66.0
+           20.0     228.4       66.0
+           40.0     384.1       66.0
+```
+
+The procedure is not underpowered -- it removes pose-linear structure of any
+magnitude, returning the same number every time. That number is the point:
+66 px is a floor, what remains once everything pose-linear has been taken
+out. On the real un-injected data the same fit improves the held-out median
+from 105 px to that identical 66 px.
+
+The shipped correction already scores 61 px on those targets. **Production
+is at the floor of its model class.** The refutations of the last two
+entries -- deadzone, weighting, saturation, following-condition fitting --
+were all attempts to do better inside a class with nothing left to give.
+
+### Finding 27 — the shipped basis class is the right one, for its data
+
+Two basis comparisons disagree, and the disagreement is informative. Fitted
+on the *benchmark's* own frames with target holdout
+(`check_correction_floor.py`), the simplest class wins:
+
+```
+                 none   linear   piecewise   interact   quadratic
+still            39.3     31.7        37.5       47.3        45.2
+head-following  105.1     51.2        66.0       66.5        68.3
+```
+
+Fitted on the *pose stage's* frames, which is what production actually does,
+the ranking reverses (`check_production_basis_class.py`):
+
+```
+class        held-out   still   moving   ratio
+linear            174    36.0     71.9    2.00
+piecewise         123    35.5     82.9    2.33
+interact          114    35.5     65.9    1.86
+```
+
+`interact` is basis_order=3, shipped earlier today. Its gain was originally
+measured as 84 -> 60 px on a single session, well inside Finding 23's +-40%
+band, so it was landed on evidence that did not support it. This comparison
+is controlled -- same IRLS, same weights, same neutral and scale, only the
+basis varies -- and it holds in all three sessions. The choice was right;
+the reasoning behind it was not. Left as is, now for a stated reason.
+
+The two tables also say something about the pose stage: the extremes it
+visits induce couplings that the interaction terms are needed to absorb,
+while a fit on the use distribution needs no such terms.
+
+### Finding 28 — four more mechanisms refuted, and what that leaves
+
+* **Small-angle weighting.** Leaning the fit toward the angles ordinary use
+  covers leaves the benchmark unmoved (65.4 -> 64.9) and degrades the
+  held-out worst leg 110 -> 235 px (`check_pose_weighting.py`). It could not
+  have worked: the stage accepts a frame only past its deadband, so there is
+  no small-angle data to upweight, only the centre leg at exactly zero.
+* **The calibration's own head drift** as a small-angle source. The user
+  holds still: 0.6/0.9/1.2 degrees of yaw and 1.9/2.3/2.9 of pitch across
+  900 held-out calibration frames. Slopes fitted from that are noise -- yaw
+  into x reads -38.8/-5.2/-6.2 px/deg across sessions
+  (`check_calibration_drift_evidence.py`).
+* **A saturating response.** Split by excursion on the head-following runs,
+  the outer band is generally *steeper* than the inner (yaw into x
+  -12.7 -> -24.1, roll into x 23.3 -> 36.2). The response is linear to
+  slightly expansive, so the extremes the stage visits are not
+  mis-measuring the range use covers (`check_response_saturation.py`). This
+  closes the whole "wrong angle distribution" family, including the capture
+  change it was heading toward.
+* **Settling lag.** The head is effectively stationary while frames are
+  collected even on following runs -- 0.5-0.8 degrees of yaw travel within
+  the window against 0.07-0.09 on still runs -- and the second half of each
+  window is no better than the first (`check_collection_settling.py`). The
+  error is a genuine static error at a rotated pose, not dynamics.
+
+Also measured: the stage and the use condition disagree sharply about the
+slopes (`check_stage_vs_use_slopes.py`), pitch into horizontal error reading
+-0.4/-0.5/+2.0 px/deg at the stage against -15.4/-13.2/-7.6 in use. That
+looked like the stage measuring the wrong thing, but fitting the correction
+on the use condition instead does not transfer -- 63.5 px against the
+shipped 61.2 on held-out moving targets, and 40.9 against 35.5 on the still
+run, with one session degrading to 62.4 (`check_following_stage_fit.py`).
+Those large "wanted" slopes are a target-position field in disguise, exactly
+as the 0.96 yaw/target-x collinearity warned.
+
+### Verification
+
+402 tests pass. `ruff check`/`format` clean on the six new scripts.
+
+### Next
+
+The head-motion error is static, real, and not a function of head pose as
+measured -- so it lives upstream of the screen mapping, in the gaze estimate
+or in the normalization that feeds it. Finding 25 already showed the raw
+neural ray degrades only on moving runs. The numeric run store cannot reach
+that; the recorded image datasets can, and now write correctly on this
+machine. That is the only open lead left.
