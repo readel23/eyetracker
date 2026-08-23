@@ -5056,3 +5056,130 @@ captured). `ruff check`/`format` clean; UI smoke-tested offscreen.
    and pitch/depth are 0.48 correlated inside the manoeuvre -- the user
    leans in as they tilt. Worth separating.
 3. The dataset is now collectable, so the image-level questions open up.
+
+## 2026-08-23 (continued 4) — the benchmark cannot resolve the differences I was chasing
+
+### Context
+
+Fourth live session of the day, first with the rotation-interaction basis
+active ("rotation interaction terms were included" in the report). The user
+called the results bad. They are not obviously worse than the previous
+session, and that turns out to be the point.
+
+```
+                    08:57    10:05    11:25
+calibration median   34.3     20.5     41.8  px
+still benchmark      44.1     27.6     35.5  px
+head-following       82.9     73.4     65.9  px   (retained model, same frames)
+ratio                1.88     2.66     1.86
+```
+
+### Finding 23 — a 25-point median has a +-40% repeat-run band
+
+Resampling each run's own targets, the 10-90% band of its median:
+
+```
+run                          reported   band
+08-23 08:59  still              44.1    41.5 -  57.8
+08-23 09:00  head-following     53.8    45.0 -  66.7
+08-23 10:07  still              27.6    22.5 -  35.2
+08-23 10:08  head-following     92.3    77.1 - 130.9
+08-23 11:26  still              35.5    33.0 -  44.9
+08-23 11:28  head-following     69.4    40.3 - 117.4
+```
+
+And splitting a single run's frames into halves, scoring each independently:
+the 11:28 run gives 49.6 px and 79.1 px. One run, two answers, 30 px apart.
+
+The day's swings -- still 44.1/27.6/35.5, head-following 82.9/73.4/65.9 --
+sit inside these bands. So most of what looked like session-to-session
+progress and regression is the measurement, and every comparison in this
+round that turned on 5-15 px was below the noise floor, including several I
+drew conclusions from. `calculate_benchmark_metrics` now carries the band
+and the report prints it.
+
+### Finding 24 — five candidate improvements, all refuted on held-out targets
+
+The head-following residual is strongly explained by products of head pose
+and target position -- 62-87% of variance against 47-83% for pose alone.
+But on that run head yaw and target x are 0.96 correlated, so a regression
+cannot separate a genuine interaction from a smooth field in either
+variable. Splitting the run's targets into interleaved halves, fitting on
+one and scoring on the other, can. Median residual on targets the fit never
+saw:
+
+```
+run                   shipped   pose   +position   +product   +eye-in-head
+08-23 09:00 following    53.8   48.2        51.5       68.5           51.7
+08-23 10:08 following    92.3   61.8        61.3       63.4           73.2
+08-23 11:28 following    69.4   60.1        71.7       70.3           69.8
+08-23 10:07 still        27.6   29.8        35.2       35.7           34.5
+```
+
+Only plain head pose generalizes. Target position, its products with pose,
+and the eye-in-head angle all score worse on unseen targets. That closes
+off the protocol change this was heading toward -- running the pose stage at
+several screen targets -- before it was built.
+
+Also tested and refuted this round:
+
+* **Head-frame correction.** `PersonalGazeRayCorrector` works in camera
+  coordinates while what it corrects, the optical-to-visual axis offset, is
+  fixed in the head's frame. Recomputing every benchmark frame's angular
+  error in the head frame instead gives 0.74 deg against 0.74 deg, 1.04
+  against 1.06 -- indistinguishable. At the 1 deg error and 10-20 deg
+  rotations involved, the frame simply does not matter
+  (`scripts/check_head_frame_correction.py`).
+* **The correction's deadzone.** It subtracts a fixed 2.0-2.5 degrees from
+  every state, sized against a pose stage that swings +-13 degrees, while
+  the head-following runs cover only 4.5-8.8 degrees of pitch -- so most of
+  their frames should receive no pitch correction at all. That is a real
+  mechanism and it matches the one consistently under-applied term (pitch
+  into horizontal error: wanted -13.4/-13.8/-8.9 px/deg, supplied
+  -1.0/-3.0/+0.2). But sweeping the deadzone to half, a quarter and zero
+  makes the head-following median worse on two of three sessions and the
+  held-out worst leg worse on one; x1.00 is the best setting measured
+  (`scripts/check_pose_deadzone.py`). Given Finding 23, the sweep may
+  simply lack the resolution to see anything.
+* **Per-axis gating**, a second time, now scored on the benchmarks rather
+  than on the worst held-out leg (`check_axis_gating_on_benchmark.py`). No
+  change up to a 16 mm bar; worse above it.
+
+### Finding 25 — where the eccentricity actually comes from
+
+The calibration holdout reads centre 8 px, edges 31 px, corners 50 px,
+which looked like a mapper that falls apart off-axis. Split by
+eccentricity band on the benchmarks themselves it is milder than that and
+appears almost entirely under head motion:
+
+```
+run                        centre   middle   outer
+08-23 11:26 still              22       30      43  px
+08-23 11:28 head-following      4       55     119  px
+```
+
+The RAW neural ray, intersected with the monitor before any personal
+correction, is flat across the bands on still runs (379/336/341,
+412/379/397) and grows only on the moving ones (273/346/408). So there is
+no static off-axis defect in the ray to fix; the corner growth is the
+head-rotation error again, wearing target position as a disguise because
+the two are collinear in that run.
+
+Note also that the holdout's "corner" label is not corners:
+`calculate_validation_metrics` files any region whose name contains "left"
+or "right" under corner, which includes the mid-edge targets.
+
+### Verification
+
+402 tests pass (2 new for the repeat-run band). `ruff check`/`format`
+clean; UI smoke-tested offscreen.
+
+### Next
+
+1. The benchmark needs to resolve better before any further correction work
+   is worth doing. More targets is the direct lever -- the band is dominated
+   by resampling 25 unequal targets -- and a repeated run would let the
+   band be measured rather than estimated.
+2. Everything cheap on the head-motion side has now been tried. What
+   remains untested is the image-level question the numeric runs cannot
+   reach, and the dataset capture that would answer it now works.
