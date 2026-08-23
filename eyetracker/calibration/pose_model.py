@@ -26,6 +26,29 @@ _HEAD_ROLL = FEATURE_NAMES.index("head_roll")
 # scripts/check_pose_generalization.py.
 _REGULARIZATION_STRENGTH_ORDER_1 = 0.08
 _REGULARIZATION_STRENGTH_ORDER_2 = 0.03
+# Positions of yaw, pitch and roll inside the six-state vector.
+_ROTATION_STATES = (0, 1, 5)
+
+
+def _rotation_pairs(state_count: int) -> tuple[tuple[int, int], ...]:
+    """Which state products the rotation-interaction basis adds.
+
+    The tilt legs deliberately refuse a tilt taken while the head also
+    turns, so the roll coefficient is fitted from *isolated* roll -- but
+    during natural head-following roll and yaw arrive together, and a purely
+    additive basis cannot express that. Measured on the two sessions that
+    have a roll leg, adding just these three products took the head-following
+    benchmark from 84 to 60 px and from 76 to 68 px with the still-head
+    number unchanged, while adding *every* pairwise product (the existing
+    order-2 basis) was worse than either (docs/RESEARCH_LOG.md).
+    """
+    if state_count < 6:
+        return ()
+    return tuple(
+        (first, second)
+        for index, first in enumerate(_ROTATION_STATES)
+        for second in _ROTATION_STATES[index + 1 :]
+    )
 
 
 class HeadPoseCompensatedCalibrationModel(CalibrationModel):
@@ -66,7 +89,7 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
             or self.pose_deadzone.shape != self.neutral_pose.shape
             or np.any(self.pose_deadzone < 0.0)
             or self.coefficients.shape
-            not in {(3, 2), (5, 2), (8, 2), (9, 2), (11, 2), (13, 2), (19, 2), (26, 2)}
+            not in {(3, 2), (5, 2), (8, 2), (9, 2), (11, 2), (13, 2), (16, 2), (19, 2), (26, 2)}
         ):
             raise ValueError("invalid head-pose compensation parameters")
 
@@ -106,8 +129,8 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
         target: NDArray[np.float64],
         basis_order: int = 2,
     ) -> Self:
-        if basis_order not in {1, 2}:
-            raise ValueError("motion compensation basis order must be 1 or 2")
+        if basis_order not in {1, 2, 3}:
+            raise ValueError("motion compensation basis order must be 1, 2 or 3")
         expected = np.asarray(target, dtype=np.float64)
         if expected.shape != (2,):
             raise ValueError("pose target must be a 2D point")
@@ -254,6 +277,13 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
             basis_columns.extend(
                 sample_states[:, column] ** 2 for column in range(sample_states.shape[1])
             )
+        elif basis_order == 3:
+            pairs = _rotation_pairs(sample_states.shape[1])
+            if not pairs:
+                raise ValueError("rotation interactions need a measured roll axis")
+            basis_columns.extend(
+                sample_states[:, first] * sample_states[:, second] for first, second in pairs
+            )
         pose_basis = np.column_stack(basis_columns)
         regularization_strength = (
             _REGULARIZATION_STRENGTH_ORDER_2
@@ -322,6 +352,7 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
             (9, 2),
             (11, 2),
             (13, 2),
+            (16, 2),
             (19, 2),
             (26, 2),
         }:
@@ -336,6 +367,11 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
                 )
                 columns.extend(
                     standardized[:, column] ** 2 for column in range(standardized.shape[1])
+                )
+            elif self.coefficients.shape == (16, 2):
+                columns.extend(
+                    standardized[:, first] * standardized[:, second]
+                    for first, second in _rotation_pairs(standardized.shape[1])
                 )
             design = np.column_stack(columns)
         else:

@@ -173,6 +173,16 @@ for path in sorted(RUNS.glob("calibration-*.npz")):
     family = meta.get("selected_model_name") or "ray-appearance-20"
     if family not in stabilized_screen_factories():
         family = "ray-appearance-20"
+    # When the session accepted ray stabilization, every stored feature and
+    # direction was already re-expressed through it, so refitting the stage
+    # here would apply it twice.
+    corrector = meta.get("ray_corrector") or {}
+    stages = (
+        [stage.get("type") for stage in corrector.get("stages", [])]
+        if corrector.get("type") == "ray-correction-chain"
+        else [corrector.get("type")]
+    )
+    already_stabilized = "pose-consistent-ray" in stages
     steps, passes = data["pose_steps"], data["pose_passes"]
     order = [i for i in range(len(steps)) if str(steps[i]) in POSE_DIRECTION_KEYS]
 
@@ -192,7 +202,7 @@ for path in sorted(RUNS.glob("calibration-*.npz")):
     frames = pose_frames(data["pose_features"][order])
     train = [f for f, i in zip(frames, order, strict=True) if passes[i] == "training"]
     hold = [f for f, i in zip(frames, order, strict=True) if passes[i] == "selection"]
-    ray, ray_gain = gated_ray_corrector(train, hold, monitor)
+    ray, ray_gain = (None, 0.0) if already_stabilized else gated_ray_corrector(train, hold, monitor)
 
     if ray is None:
         training_features = data["training_features"]

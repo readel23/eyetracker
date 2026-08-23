@@ -394,6 +394,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "Head-tilt robustness": "Устойчивость к наклону головы",
         "Focal length pooled across this camera": "Фокусное расстояние усреднено по этой камере",
         "accepted estimates": "принятых измерений",
+        "Rotation interaction terms were included.": "Учтены совместные повороты головы (рыскание/наклон/крен).",
         "tilt left": "наклон влево",
         "tilt right": "наклон вправо",
         "Head-movement refinement skipped because too few reliable frames were captured.": "Уточнение при движении головы пропущено: получено слишком мало надёжных кадров.",

@@ -1205,3 +1205,99 @@ def test_a_leg_that_cannot_reach_the_sample_target_is_released_not_stuck() -> No
     turn(500, started + PoseRobustnessSession._RELIEF_SECONDS + 1.0)
 
     assert session.step.key != "left"
+
+
+def _six_state_frames(roll_gain: float, interaction_gain: float) -> list[PoseCalibrationFrame]:
+    # Turning the head rolls it a little and tilting it turns a little: the
+    # real captures show yaw legs at roll -6/+5 deg and a tilt leg at yaw
+    # +5 deg. That incidental coupling is what makes the product term
+    # identifiable at all -- the legs never *deliberately* combine the two.
+    specs = (
+        ("center", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        ("left", -12.0, 0.0, -6.0, 0.0, 0.0, 0.0),
+        ("right", 12.0, 0.0, 5.0, 0.0, 0.0, 0.0),
+        ("up", 0.0, -9.0, -1.0, 0.0, 0.0, 0.0),
+        ("down", 0.0, 9.0, -1.0, 0.0, 0.0, 0.0),
+        ("tilt-left", -1.0, 0.0, -10.0, 0.0, 0.0, 0.0),
+        ("tilt-right", 5.0, 0.0, 10.0, 0.0, 0.0, 0.0),
+        ("shift-left", 0.0, 0.0, 0.0, -30.0, 0.0, 0.0),
+        ("shift-right", 0.0, 0.0, 0.0, 30.0, 0.0, 0.0),
+        ("shift-up", 0.0, 0.0, 0.0, 0.0, -24.0, 0.0),
+        ("shift-down", 0.0, 0.0, 0.0, 0.0, 24.0, 0.0),
+        ("near", 0.0, 0.0, 0.0, 0.0, 0.0, -45.0),
+        ("far", 0.0, 0.0, 0.0, 0.0, 0.0, 45.0),
+    )
+    frames = []
+    for step, yaw, pitch, roll, head_x, head_y, depth in specs:
+        for jitter in (-0.20, -0.08, 0.08, 0.20):
+            frame = _pose_frame(
+                step, yaw + jitter, pitch - jitter * 0.25, roll, head_x=head_x, head_y=head_y
+            )
+            values = frame.sample.features.copy()
+            values[FEATURE_NAMES.index("head_z")] = 600.0 + depth
+            values[FEATURE_NAMES.index("gaze_yaw")] += (
+                roll * roll_gain + yaw * roll * interaction_gain
+            )
+            frames.append(PoseCalibrationFrame(step, replace(frame.sample, features=values)))
+    return frames
+
+
+def test_rotation_interaction_basis_captures_a_combined_turn_and_tilt() -> None:
+    """The tilt legs isolate roll on purpose, so the mixed case is unobserved.
+
+    They refuse a tilt taken while the head also turns, which is what makes
+    the roll coefficient identifiable -- and also what leaves the combined
+    yaw-and-roll case, the one natural head-following actually produces,
+    outside anything an additive basis can express. Adding just the three
+    rotation products took the head-following benchmark from 84 to 60 px and
+    from 76 to 68 px on the two sessions that have a roll leg
+    (docs/RESEARCH_LOG.md).
+    """
+    targets = np.asarray(
+        [(x, y) for y in (144.0, 720.0, 1296.0) for x in (256.0, 1280.0, 2304.0)],
+        dtype=np.float64,
+    )
+    features = np.asarray([_pose_feature(x, y) for x, y in targets for _ in range(3)])
+    base = RobustGazeCalibrationModel("neural", local_correction=False)
+    base.fit(features, np.repeat(targets, 3, axis=0))
+    frames = _six_state_frames(roll_gain=0.30, interaction_gain=0.04)
+    target = np.asarray([1280.0, 720.0], dtype=np.float64)
+
+    additive = HeadPoseCompensatedCalibrationModel.fit_from_frames(
+        base, frames, target, basis_order=1
+    )
+    interacting = HeadPoseCompensatedCalibrationModel.fit_from_frames(
+        base, frames, target, basis_order=3
+    )
+
+    assert additive.coefficients.shape == (13, 2)
+    assert interacting.coefficients.shape == (16, 2)
+    # A frame that turns *and* tilts at once, which no leg ever measured.
+    combined = _pose_frame("left", -12.0, 0.0, -14.0).sample.features.copy()
+    combined[FEATURE_NAMES.index("head_z")] = 600.0
+    combined[FEATURE_NAMES.index("gaze_yaw")] += -14.0 * 0.30 + -12.0 * -14.0 * 0.04
+    assert abs(interacting.predict(combined)[0] - 1280.0) < abs(
+        additive.predict(combined)[0] - 1280.0
+    )
+    every = np.asarray([frame.sample.features for frame in frames])
+    restored = calibration_model_from_dict(interacting.to_dict())
+    assert restored.predict(every) == pytest.approx(interacting.predict(every))
+
+
+def test_rotation_interactions_need_a_measured_roll_axis() -> None:
+    """A session captured before the tilt legs existed has no roll to cross."""
+    targets = np.asarray(
+        [(x, y) for y in (144.0, 720.0, 1296.0) for x in (256.0, 1280.0, 2304.0)],
+        dtype=np.float64,
+    )
+    features = np.asarray([_pose_feature(x, y) for x, y in targets for _ in range(3)])
+    base = RobustGazeCalibrationModel("neural", local_correction=False)
+    base.fit(features, np.repeat(targets, 3, axis=0))
+    frames = [
+        frame for frame in _six_state_frames(0.3, 0.0) if not frame.step_key.startswith("tilt-")
+    ]
+
+    with pytest.raises(ValueError, match="roll"):
+        HeadPoseCompensatedCalibrationModel.fit_from_frames(
+            base, frames, np.asarray([1280.0, 720.0], dtype=np.float64), basis_order=3
+        )

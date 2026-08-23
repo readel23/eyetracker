@@ -2663,30 +2663,49 @@ class CalibrationDialog(QDialog):
                 *session.training_samples,
                 *(frame.sample for frame in session.held_out_frames),
             ]
-            directional_candidates = [
-                (
-                    basis_order,
-                    HeadPoseCompensatedCalibrationModel.fit_from_frames(
-                        self._model,
-                        session.training_frames,
-                        np.asarray([session.target.x, session.target.y], dtype=np.float64),
-                        basis_order=basis_order,
-                    ),
-                    HeadPoseCompensatedCalibrationModel.fit_from_frames(
-                        self._model,
-                        session.held_out_frames,
-                        np.asarray([session.target.x, session.target.y], dtype=np.float64),
-                        basis_order=basis_order,
-                    ),
-                )
-                # The correction is an interpolation around a measured
-                # neutral pose. Quadratic terms fit the deliberately extreme
-                # endpoints but the 2026-08-14 numeric replay showed a 90 px
-                # sign-changing overshoot only 4 degrees from neutral. A
-                # piecewise-linear basis is identifiable from two passes and
-                # remains bounded outside their measured range.
-                for basis_order in (1,)
-            ]
+            # 1 is the piecewise-linear basis. 3 adds the three
+            # rotation-by-rotation products on top of it, which the tilt legs
+            # make identifiable and which nothing else can express: those legs
+            # deliberately refuse a tilt taken while the head also turns, so
+            # roll is fitted in isolation while natural head-following mixes
+            # it with yaw. Measured on the two sessions that have a roll leg,
+            # it took the head-following benchmark from 84 to 60 px and from
+            # 76 to 68 px with the still-head number unchanged.
+            #
+            # Order 2, which adds *every* pairwise product plus squares, stays
+            # out: it was worse than either here, and the 2026-08-14 numeric
+            # replay showed its quadratic terms producing a 90 px sign-changing
+            # overshoot only 4 degrees from neutral.
+            directional_candidates = []
+            for basis_order in (1, 3):
+                try:
+                    directional_candidates.append(
+                        (
+                            basis_order,
+                            HeadPoseCompensatedCalibrationModel.fit_from_frames(
+                                self._model,
+                                session.training_frames,
+                                np.asarray(
+                                    [session.target.x, session.target.y], dtype=np.float64
+                                ),
+                                basis_order=basis_order,
+                            ),
+                            HeadPoseCompensatedCalibrationModel.fit_from_frames(
+                                self._model,
+                                session.held_out_frames,
+                                np.asarray(
+                                    [session.target.x, session.target.y], dtype=np.float64
+                                ),
+                                basis_order=basis_order,
+                            ),
+                        )
+                    )
+                except (ValueError, np.linalg.LinAlgError):
+                    # Order 3 needs a measured roll axis; a session captured
+                    # before the tilt legs existed simply has one candidate.
+                    continue
+            if not directional_candidates:
+                raise ValueError("no pose correction basis could be fitted")
             assert self.validation is not None
             accepted_candidates = []
             for basis_order, forward_full, reverse_full in directional_candidates:
@@ -2761,7 +2780,6 @@ class CalibrationDialog(QDialog):
                 latest_pass_model,
             ) = min(accepted_candidates, key=lambda item: (item[0], item[1]))
             self.pose_refinement_gain = -negative_gain
-            del selected_basis_order
             # Which gain to use, and whether to correct at all, were decided
             # entirely cross-pass above: each candidate was fitted on one pass
             # and scored on the other. With that settled, refitting the
@@ -2784,7 +2802,7 @@ class CalibrationDialog(QDialog):
                     self._model,
                     [*session.training_frames, *session.held_out_frames],
                     np.asarray([session.target.x, session.target.y], dtype=np.float64),
-                    basis_order=1,
+                    basis_order=selected_basis_order,
                 ).scaled(self.pose_refinement_gain)
                 refit_errors, refit_drifts = pose_metrics_for_model(
                     [*session.training_frames, *session.held_out_frames],
@@ -2848,6 +2866,11 @@ class CalibrationDialog(QDialog):
                 "Head-movement refinement passed bidirectional two-pass validation and was applied."
             )
             + f" {self._tr('Correction strength')}: {self.pose_refinement_gain:.0%}."
+            + (
+                f" {self._tr('Rotation interaction terms were included.')}"
+                if selected_basis_order == 3
+                else ""
+            )
         )
         return candidate_errors, candidate_drifts
 
