@@ -4702,3 +4702,151 @@ recorded data to validate against; everything else is replay.
    also the axis most confounded with yaw inside the manoeuvre. Worth its
    own pass once the longer legs have made the measurement stable enough to
    attribute.
+
+## 2026-08-23 (continued) — roll turns out to matter, and the confirmation gate was comparing two different measurements
+
+### Context
+
+Second live session on the same day, this time with the roll leg, the
+tripled per-leg evidence, and both correction stages enabled. The user also
+attempted a developer dataset capture, which failed.
+
+### Finding 15 — the dataset capture cannot write to a Cyrillic path
+
+The capture produced an empty session and
+
+```
+OSError: could not write dataset image
+C:\Users\readel\OneDrive\???????\data\session_.../frames/000000.jpg
+```
+
+`cv2.imwrite` hands the path to OpenCV's C++ layer, which on Windows
+converts it to the active ANSI codepage and returns False when that
+conversion loses characters -- the mojibake in the message is that
+conversion failing in front of us. Reproduced directly: `imwrite` returns
+False on a Cyrillic path while `imencode` plus `Path.write_bytes` succeeds.
+
+Every Russian-locale Windows install hits this by default, since
+"Документы" is the standard Documents folder name, and the same call sat
+behind PNG heatmap export. Both now go through `compat.write_image`.
+
+### Finding 16 — the tripled evidence and the roll leg both paid off
+
+The pose stage collected 1167 frames against 301, and every axis improved
+against the previous session (which already had the day's earlier fixes):
+
+```
+                  08-22    08-23 07:46   08-23 08:57
+pose max drift     376         215            91  px
+left               398          64            76
+right              229          56            27
+up                  76         117            35
+down               209          44            20
+translation left    65         119            26
+translation right   64         212            24
+tilt left            -           -            33
+tilt right           -           -            93
+```
+
+Roll answers its own question from Finding 11: uncorrected, `tilt-right`
+carried 180 px of leak -- the third-largest axis after the two yaw legs --
+so the wide scatter was hiding a real effect, not a null one. It corrects
+to 62 px held-out. The dedicated leg also does what it was for: yaw/roll
+correlation inside the motion frames fell from -0.92 to **-0.33**, so the
+two are separable now instead of riding on each other.
+
+The ray stabilization was accepted for the first time (452 -> 71 px on its
+own metric) and the screen model was re-selected to `ray-affine` after it.
+Checked directly: on this session `ray-affine` beats every other family on
+both benchmarks, so that pick was right, and the family question from
+Finding 8 does not reopen.
+
+### Finding 17 — the shifted run measures a model nobody keeps
+
+The report showed 44.1 px still and 53.8 px moving, an apparent 1.22 ratio.
+That 53.8 belongs to `ray-local-dense + pose`, the temporary dense
+refinement, which was **rejected**. The retained `ray-affine + pose`,
+scored on those same frames, is 82.9 px -- a real ratio of 1.88.
+
+So the only run in which the head moves was measuring a discarded
+candidate, and the shipped model had no head-motion number at all. The
+frames are stored, so the retained model is now re-scored on them for free
+and reported next to the candidate, plus a history row ("kept model, same
+frames") so the ratio is trackable.
+
+### Finding 18 — and the gate that discarded it was comparing still to moving
+
+`should_accept_refinement_confirmation` took the *standard* run's metrics
+as its baseline. Those are the still-head run. Across the nine recorded
+pairs the standard grid holds the head under 1 degree of yaw while the
+shifted confirmation covers 12-27 degrees, and that alone lifts P95 from
+70-133 px to 140-378 px. Its tail clause was therefore firing on the head
+moving, not on the candidate.
+
+Replayed with the retained model scored on the confirmation frames as the
+baseline instead -- same frames, same conditions, only the model differs:
+
+```
+pair            retained (same frames)   candidate      still-head   same-frames
+08-19 11:36           52.1 / 142.2      35.3 /  77.0      REJECT       accept
+08-20 09:22           76.2 / 201.7      64.7 / 174.2      REJECT       accept
+08-20 11:23          105.1 / 203.3     186.6 / 350.8      REJECT       REJECT
+08-21 10:14           94.8 / 191.2      66.7 / 141.2      accept       accept
+08-21 13:49           69.0 / 182.9      93.9 / 347.7      REJECT       REJECT
+08-21 16:48           91.5 / 184.5     139.5 / 306.7      REJECT       REJECT
+08-22 16:06          138.8 / 327.2     174.0 / 377.7      REJECT       REJECT
+08-23 07:49           77.2 / 168.9      72.9 / 140.0      REJECT       accept
+08-23 08:59           82.9 / 169.9      53.8 / 143.3      REJECT       accept
+```
+
+Four candidates flip to accepted, every one of them a genuine improvement
+on independent frames; the four that were really worse stay rejected. The
+fix is discriminating, not merely permissive.
+
+Effect on what ships, median over the nine pairs:
+
+```
+moving-head accuracy   82.9 -> 69.0 px
+moving / still ratio   1.56 -> 1.29
+latest session         82.9 -> 53.8 px, ratio 1.88 -> 1.22
+```
+
+The candidate's *still-head* accuracy stays unmeasured by construction --
+it is fitted from the standard grid, which is precisely why the shifted
+grid exists -- so only the moving-head number is claimed here.
+
+### Finding 19 — per-axis gating: tested, no effect
+
+The whole correction is gated on the largest measured leak, so an axis with
+nothing to correct still gets a fitted coefficient, and the audit shows that
+costing real accuracy on the small axes (`shift-down` 12 px uncorrected to
+51 px held-out, `near` 17 to 36). Silencing a state whose own leg pair is
+below a threshold (`scripts/check_per_axis_gating.py`) cleans those up but
+does not move the worst leg at all -- 143 px at every threshold from 0 to
+20 mm, and worse at 30 mm. The worst leg is always an axis with a large
+leak, which is never silenced. Not landed: it fixes nothing that is
+currently binding.
+
+### Verification
+
+395 tests pass (3 new: the Cyrillic-path write, the retained-model
+re-scoring, and the confirmation gate's baseline). `ruff check`/`format`
+clean on shipped code and on the harnesses added this session; UI
+smoke-tested offscreen.
+
+### Next
+
+1. Static accuracy is now the binding term, not head motion: 44 px median
+   (0.82 deg) against the project's 20 px bar, and the moving-head number
+   is only 1.2-1.3x of it. Every head-motion lever found so far is either
+   landed or measured and rejected.
+2. The focal length the automatic intrinsics return moved 1374 -> 1783 px
+   across three sessions of the same camera on the same day, and the
+   reported eye distance tracks it almost exactly (639 -> 837 mm). A
+   physical constant should not do that. It scales the whole metric
+   geometry, and cross-session averaging per camera is the obvious
+   candidate. Not attempted yet.
+3. The dataset capture now works, so the first real image dataset can be
+   collected -- which is the only route to questions the numeric runs
+   cannot answer, such as whether the even pitch defect of Finding 3 is
+   gaze-dependent.
