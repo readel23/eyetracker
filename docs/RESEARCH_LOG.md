@@ -4348,3 +4348,183 @@ has yet run against these changes.
    per-session fit. Not attempted here: it cannot be separated from a
    behavioural explanation (imperfect fixation during a head turn) with
    held-centre data alone.
+
+## 2026-08-22 (continued) — the benchmark pair was measuring two different things, and only one of them resembles ordinary use
+
+### Finding 6 — the second run of every pair is a head-motion test in disguise
+
+Looking for what still explained the user's "the point sits significantly
+above or below in ordinary use" after Finding 2's fix, the head pose
+recorded during each benchmark run turned out to be the discriminating
+variable, and it is not remotely comparable between the two runs of a pair:
+
+```
+run (same sitting, minutes apart)   head-yaw 5-95 spread   corr(head yaw, target x)
+first  (standard grid)                       0.4-0.9 deg              -0.05 .. -0.86
+second (shifted confirmation)               12  -27  deg              -0.81 .. -0.98
+```
+
+During the first run the user holds still. During the second they turn
+their head to follow the targets, almost perfectly linearly in target x.
+That is not misbehaviour, it is ordinary eye-head coordination: a 27-inch
+display at 700 mm spans +-23 deg horizontally, past where people stop
+moving only their eyes.
+
+Two consequences.
+
+First, the long-running puzzle of "the shifted confirmation always
+regresses" (2026-08-14 onward, repeatedly attributed to overfitting of the
+dense refinement) has a much simpler explanation. With a measured 25 px/deg
+yaw leak in the RAW ray, 8 deg of head turn is 200 px, which is the entire
+gap. The confirmation grid is not harder; it is measured under head motion.
+
+Second, and more useful: this is the missing off-centre head-motion test
+the previous entry's Finding 5 said did not exist. The pose stage only ever
+holds a centre target, so nothing could distinguish a screen-space
+correction fitted at centre from a ray-space one that should generalize.
+The confirmation runs can.
+
+### The answer that test gives
+
+`scripts/check_head_following_benchmark.py`, medians over the seven
+recorded pairs, models fitted only from the calibration session:
+
+```
+                   still head        head-following
+uncorrected          41 /  80 px       110 / 252 px
+screen-space         42 /  78 px        68 / 180 px
+ray-space            41 /  79 px        90 / 233 px
+```
+
+The screen-space correction wins at off-centre targets too, which is the
+opposite of what the geometry argued for and settles Finding 5's caveat
+against the ray-space stage. The ceiling relaxation stays reverted.
+
+It also directly answers the user's complaint: ordinary use is the
+head-following column, and it was 110 px (2.1 deg) with the correction
+switched off.
+
+### Finding 7 — two changes the new test justified
+
+**Refit the accepted correction on both passes.** Which gain, and whether
+to correct at all, are still decided entirely cross-pass. Only the final
+coefficients are refit -- the same "lock the choice on the holdout, then
+refit on every labelled point" step `_reselect_screen_model_after_ray_
+update` already performs for the screen model. Worth 81 -> 68 px with head
+motion and 53 -> 48 px on a still head. The single-pass model stays the
+fallback when the refit does not reproduce the cross-pass result.
+
+**Require a minimum measured leak of 35 mm before fitting anything.** Below
+that the correction has no signal worth fitting and only contributes its
+own variance: the single recorded session under the bar (118 px of drift,
+about 27 mm) was also the only one where the fitted correction made things
+worse -- 41 -> 72 px on a still head and 52 -> 65 px on a moving one --
+while every session above the bar improved. Two alternative, more
+self-calibrating formulations were tried first and both failed to separate
+that session from the healthy ones: cross-pass agreement of the measured
+leak (it was the *highest* of all 17 at 0.98) and a signal-to-noise ratio
+built from the two passes' disagreement (3.06, squarely mid-pack). The
+discriminating quantity really is the absolute size of the leak. Thin
+evidence for the exact value; documented as a parameter to re-measure.
+
+With both in place, and with every live gate applied:
+
+```
+head-following   110 -> 68 px median, 252 -> 180 px P95
+still head        41 -> 42 px median,  80 ->  78 px P95
+```
+
+### Finding 8 — the shrinkage default survives the new test
+
+The previous entry noted that `ray-appearance-20` carries 2.6x the
+head-pose leak of the geometric families while model selection never looks
+at that axis. Re-run against the head-following benchmark with the live
+correction applied, it is nonetheless the best family on both axes:
+
+```
+family              head-following      still head
+ray-affine             98 / 189 px       45 / 111 px
+ray-local-dense        98 / 189 px       47 / 110 px
+ray-appearance-12      83 / 174 px       54 /  99 px
+ray-appearance-20      68 / 180 px       42 /  78 px
+```
+
+Its leak is larger but far more reproducible, so the correction removes
+much more of it (110 -> 68 px, against ray-affine's 103 -> 98 px). The
+2026-08-21 shrinkage default stands, and Finding 2's fix is what makes it
+safe: the combination shipping before today was the worst available one --
+the leakiest family with its correction switched off.
+
+### Finding 9 — head pose and target position are confounded during calibration; decorrelating hurts
+
+Across 22 recorded sessions, during the 25-point spatial pass the user's
+head pitch correlates with target y at r = -0.51 .. -0.94 (median -0.82)
+over a range of only 2.2-3.8 deg, i.e. a fitted slope of 270-750 px per
+degree. Head yaw against target x is weaker but present (r up to -0.93).
+Any mapper that can see head pose -- which `ray-appearance-*` can, through
+the ResNet representation -- can use it as a shortcut for target position,
+and extrapolating a 500 px/deg slope outside a 3 deg training range is
+exactly the failure mode that produces "the point is significantly above or
+below".
+
+Tested: residualize the 512-value embedding against head yaw/pitch before
+PCA, using coefficients fitted on the calibration anchors and applied
+identically at prediction time. **Refuted** -- it makes both conditions
+worse (still head 41 -> 47 px, head-following 111 -> 128 px). Head pose
+genuinely predicts gaze in natural viewing, so removing that channel
+removes signal, not just confound.
+
+The principled antidote already exists in the design and is the reason the
+pose stage holds one *fixed* target while the head moves: that leg breaks
+the collinearity, and the correction is fitted on the residual. It was the
+thing Finding 2 found switched off.
+
+### Finding 10 — the fx/fy split is not fitted noise
+
+The automatic pinhole solver lets fx and fy float and returns fx 1567.5 /
+fy 1493.1 on the reference camera, a 5.0% split. The same argument that
+constrains the principal point (a face occupies only the central image
+region) suggested this too was fitted noise, and fy sets the vertical
+angular scale for both solvePnP and the ETH-XGaze normalization warp, so a
+5% error would stretch the normalized crop relative to the checkpoint's
+training distribution.
+
+**Refuted.** `scripts/check_intrinsics_square_pixels.py`, 22 sessions: the
+ratio is 1.038-1.057 throughout, far too stable to be noise, and forcing
+`CALIB_FIX_ASPECT_RATIO` costs 10% RMS while throwing focal length from a
+plausible ~1570 px (44 deg horizontal field, and within 2.3% of the
+independent iris-anchored 1605 px reference) to an implausible ~2580 px
+(28 deg). The most likely reading is that the free ratio absorbs a
+consistent height/width mismatch between this user's face and the canonical
+model, and that removing that freedom destabilizes an already
+weakly-conditioned solve. Left alone.
+
+### Reporting
+
+`BenchmarkMetrics` now carries the head yaw/pitch range each run was
+measured over and the result dialog states it plainly ("head held still" /
+"head followed the targets"). The user's opening complaint was that they do
+not believe the benchmark numbers; the numbers were in fact measuring two
+different things under one name.
+
+### Verification
+
+387 tests pass (2 new for the head-motion reporting, 2 for the minimum-leak
+bar, on top of the previous entry's). `ruff check`/`format` clean.
+Everything above is offline replay of recorded numeric runs; no live camera
+session has run against these changes yet.
+
+### Next
+
+1. Live verification, now with a concrete expectation: the calibration
+   report should say head-movement refinement was applied, and the second
+   benchmark run -- the one that reflects ordinary use -- should land near
+   90 px rather than 140-175 px, while the first stays where it was.
+2. The remaining head-following gap is P95, not median: 180 px against the
+   still-head 78 px. After correction the residual yaw slope is +4.1 px/deg
+   (from ~25), so head pose explains only part of it. Worth its own pass.
+3. The pose stage still holds only a centre target. Capturing it at several
+   screen positions would let the correction model a gaze-by-head-pose
+   interaction, which is the one term neither correction can currently
+   represent, and would give Finding 5 a proper answer instead of an
+   indirect one.
