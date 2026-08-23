@@ -1,17 +1,23 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 import numpy as np
 
+from eyetracker.calibration.features import FEATURE_NAMES
 from eyetracker.calibration.points import CalibrationTarget
 from eyetracker.calibration.validation import (
+    GeometryValidationSample,
     ValidationObservation,
     angular_screen_error_degrees,
 )
 from eyetracker.screen.geometry import MonitorGeometry
 from eyetracker.vision.models import PipelineMetrics
+
+_HEAD_YAW = FEATURE_NAMES.index("head_yaw")
+_HEAD_PITCH = FEATURE_NAMES.index("head_pitch")
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +36,14 @@ class BenchmarkMetrics:
     median_capture_fps: float = float("nan")
     median_vision_fps: float = float("nan")
     dropped_frames: int = 0
+    # How much the head actually moved while the run was measured. A run
+    # taken with a still head and one taken while the user turns to follow
+    # the targets are different measurements of different things, and on
+    # recorded pairs they differ by more than a factor of two
+    # (docs/RESEARCH_LOG.md). Reporting the error without this is what made
+    # the numbers hard to trust.
+    head_yaw_spread_deg: float = float("nan")
+    head_pitch_spread_deg: float = float("nan")
 
 
 def with_runtime_metrics(
@@ -53,6 +67,28 @@ def with_runtime_metrics(
         median_capture_fps=positive_median([sample.capture_fps for sample in samples]),
         median_vision_fps=positive_median([sample.fps for sample in samples]),
         dropped_frames=max(sample.dropped_frames for sample in samples),
+    )
+
+
+def with_head_motion_metrics(
+    metrics: BenchmarkMetrics, samples: Sequence[GeometryValidationSample]
+) -> BenchmarkMetrics:
+    """Record the head-pose range the run was actually measured over."""
+    poses = np.asarray(
+        [
+            [sample.features[_HEAD_YAW], sample.features[_HEAD_PITCH]]
+            for sample in samples
+            if np.asarray(sample.features).shape == (len(FEATURE_NAMES),)
+        ],
+        dtype=np.float64,
+    )
+    if poses.shape[0] < 10 or not np.all(np.isfinite(poses)):
+        return metrics
+    low, high = np.percentile(poses, [5.0, 95.0], axis=0)
+    return replace(
+        metrics,
+        head_yaw_spread_deg=float(high[0] - low[0]),
+        head_pitch_spread_deg=float(high[1] - low[1]),
     )
 
 

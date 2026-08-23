@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -246,6 +247,24 @@ class MetricCard(QFrame):
         self.value.setObjectName("metricValue")
         layout.addWidget(self.caption)
         layout.addWidget(self.value)
+
+
+def _head_motion_line(metrics: BenchmarkMetrics) -> str:
+    """Say how much the head moved, so the error number can be read honestly.
+
+    A run measured with a still head and one measured while the user turns
+    to follow the targets are different measurements: on recorded pairs the
+    same model scored 41 px on the first and 110 px on the second
+    (docs/RESEARCH_LOG.md). Reporting only the error hid which one happened.
+    """
+    if not math.isfinite(metrics.head_yaw_spread_deg):
+        return ""
+    moved = metrics.head_yaw_spread_deg >= 4.0 or metrics.head_pitch_spread_deg >= 4.0
+    condition = "head followed the targets" if moved else "head held still"
+    return (
+        f"Head motion during the run: yaw {metrics.head_yaw_spread_deg:.1f} deg, "
+        f"pitch {metrics.head_pitch_spread_deg:.1f} deg ({condition})\n"
+    )
 
 
 class MainWindow(QMainWindow):
@@ -2089,6 +2108,7 @@ class MainWindow(QMainWindow):
                 f"total latency P95: {metrics.p95_total_latency_ms:.1f} ms\n"
                 f"Capture / vision: {metrics.median_capture_fps:.1f} / "
                 f"{metrics.median_vision_fps:.1f} Hz; dropped {metrics.dropped_frames}\n"
+                f"{_head_motion_line(metrics)}"
                 f"{history_note}{refinement_note}"
                 f"Mean angular error: {metrics.mean_angular_error_deg:.2f} deg"
             )
@@ -2121,6 +2141,7 @@ class MainWindow(QMainWindow):
             f"{metrics.p95_total_latency_ms:.1f} ms\n"
             f"Capture / vision: {metrics.median_capture_fps:.1f} / "
             f"{metrics.median_vision_fps:.1f} Hz · dropped {metrics.dropped_frames}\n"
+            f"{_head_motion_line(metrics)}"
             f"{history_note}"
             f"{refinement_note}"
             f"Mean angular error: {metrics.mean_angular_error_deg:.2f}°",

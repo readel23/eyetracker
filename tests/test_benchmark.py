@@ -6,9 +6,12 @@ import pytest
 from eyetracker.calibration.benchmark import (
     benchmark_targets,
     calculate_benchmark_metrics,
+    with_head_motion_metrics,
     with_runtime_metrics,
 )
-from eyetracker.calibration.validation import ValidationObservation
+from eyetracker.calibration.features import FEATURE_NAMES
+from eyetracker.calibration.points import CalibrationTarget
+from eyetracker.calibration.validation import GeometryValidationSample, ValidationObservation
 from eyetracker.config import ScreenConfig
 from eyetracker.screen.geometry import MonitorGeometry
 from eyetracker.vision.models import PipelineMetrics
@@ -106,3 +109,62 @@ def test_benchmark_runtime_summary_preserves_latency_rates_and_drops() -> None:
     assert enriched.median_capture_fps == pytest.approx(58.5)
     assert enriched.median_vision_fps == pytest.approx(47.0)
     assert enriched.dropped_frames == 5
+
+
+def _motion_samples(
+    yaw_spread: float, pitch_spread: float, count: int = 40
+) -> list[GeometryValidationSample]:
+    target = CalibrationTarget(100.0, 100.0, "benchmark-standard-0-0")
+    samples = []
+    for index in range(count):
+        features = np.zeros(len(FEATURE_NAMES), dtype=np.float64)
+        offset = index / (count - 1) - 0.5
+        features[FEATURE_NAMES.index("head_yaw")] = offset * yaw_spread
+        features[FEATURE_NAMES.index("head_pitch")] = offset * pitch_spread
+        samples.append(
+            GeometryValidationSample(
+                target,
+                features,
+                np.zeros(3, dtype=np.float64),
+                np.asarray([0.0, 0.0, -1.0]),
+                1.0,
+                700.0,
+            )
+        )
+    return samples
+
+
+def test_benchmark_records_how_much_the_head_moved_during_the_run() -> None:
+    """A still-head run and a head-following run measure different things.
+
+    On recorded pairs the same model scored 41 px on the first kind and
+    110 px on the second (docs/RESEARCH_LOG.md), so an error number without
+    this alongside it cannot be read honestly.
+    """
+    monitor = MonitorGeometry.from_config(ScreenConfig())
+    target = CalibrationTarget(100.0, 100.0, "benchmark-standard-0-0")
+    metrics = calculate_benchmark_metrics(
+        [ValidationObservation(target, 110.0, 105.0, 700.0)], monitor
+    )
+
+    still = with_head_motion_metrics(metrics, _motion_samples(0.8, 2.0))
+    following = with_head_motion_metrics(metrics, _motion_samples(18.0, 6.0))
+
+    assert still.head_yaw_spread_deg == pytest.approx(0.72, abs=0.1)
+    assert following.head_yaw_spread_deg == pytest.approx(16.2, abs=0.5)
+    assert following.head_pitch_spread_deg == pytest.approx(5.4, abs=0.3)
+    # Unchanged accuracy: this only annotates the conditions.
+    assert following.median_error_px == metrics.median_error_px
+
+
+def test_head_motion_is_left_unreported_when_too_few_frames_were_seen() -> None:
+    monitor = MonitorGeometry.from_config(ScreenConfig())
+    target = CalibrationTarget(100.0, 100.0, "benchmark-standard-0-0")
+    metrics = calculate_benchmark_metrics(
+        [ValidationObservation(target, 110.0, 105.0, 700.0)], monitor
+    )
+
+    assert np.isnan(with_head_motion_metrics(metrics, []).head_yaw_spread_deg)
+    assert np.isnan(
+        with_head_motion_metrics(metrics, _motion_samples(5.0, 5.0, 4)).head_yaw_spread_deg
+    )
