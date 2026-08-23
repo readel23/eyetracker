@@ -48,7 +48,11 @@ from eyetracker.camera.calibration import CameraIntrinsics
 from eyetracker.config import GazeConfig
 from eyetracker.gaze.factory import create_gaze_estimator
 from eyetracker.gaze.models import GazeRay
-from eyetracker.screen.geometry import MonitorGeometry
+from eyetracker.screen.geometry import (
+    MonitorGeometry,
+    camera_direction_to_monitor,
+    camera_point_to_monitor,
+)
 from eyetracker.screen.ray_intersection import intersect_gaze_ray_with_monitor
 from eyetracker.vision.geometry import rotation_matrix_to_euler_degrees
 from eyetracker.vision.models import FaceObservation, HeadPose
@@ -94,6 +98,28 @@ def to_screen(origins, directions, monitor):
         )
         points.append([point.raw_x, point.raw_y] if np.isfinite(point.raw_x) else [np.nan, np.nan])
     return np.asarray(points, dtype=np.float64)
+
+
+def in_monitor_frame(origins, directions, targets, monitor):
+    """Predicted and ideal ray directions, both expressed in the monitor's frame.
+
+    Comparing there rather than in camera coordinates avoids inverting the
+    camera rotation and the gaze-bias rotation, either of which would be an
+    easy place to introduce a silent sign error.
+    """
+    predicted, ideal = [], []
+    for origin, direction, target in zip(origins, directions, targets, strict=True):
+        origin_monitor = camera_point_to_monitor(origin, monitor)
+        x_mm, y_mm = monitor.pixels_to_millimeters(float(target[0]), float(target[1]))
+        ideal.append(np.asarray([x_mm, y_mm, 0.0]) - origin_monitor)
+        predicted.append(camera_direction_to_monitor(direction, monitor))
+    return np.asarray(predicted, dtype=np.float64), np.asarray(ideal, dtype=np.float64)
+
+
+def angle_between(first, second):
+    first = first / np.linalg.norm(first, axis=1, keepdims=True)
+    second = second / np.linalg.norm(second, axis=1, keepdims=True)
+    return np.degrees(np.arccos(np.clip(np.sum(first * second, axis=1), -1.0, 1.0)))
 
 
 def pixel_design(states):
@@ -234,6 +260,47 @@ def main() -> None:
         "\n  Held-out-target medians in pixels: each correction is fitted on"
         "\n  half the targets and scored on the other half, so the personalized"
         "\n  pose's constant yaw bias is absorbed exactly as calibration would."
+    )
+
+    # Twenty-five per-target medians from 143 frames is a weak statistic, and
+    # comparing two of them across conditions throws away the fact that both
+    # conditions saw the *same* frames. Angular error is per frame, so the
+    # comparison can be paired: for each frame, the angle between the
+    # predicted ray and the true eye-to-target ray, under each pose. Frame
+    # difficulty then cancels, and the question becomes how often
+    # personalizing helps rather than by how much on average.
+    print("\n  paired per-frame angular error, degrees (constant rotation fitted per condition):")
+    angular = {}
+    for name, (origins, directions, _) in results.items():
+        errors = []
+        for holdout in (0, 1):
+            train, test = side != holdout, side == holdout
+
+            def cost(parameters, subset=train, origins=origins, directions=directions):
+                moved = rotate(directions[subset], np.tile(parameters, (int(np.sum(subset)), 1)))
+                points = to_screen(origins[subset], moved, monitor)
+                return np.nan_to_num((points - targets[subset]).reshape(-1), nan=1000.0)
+
+            fitted = least_squares(
+                cost, np.zeros(3), loss="soft_l1", f_scale=60.0, x_scale=1e-3, diff_step=1e-3
+            ).x
+            moved = rotate(directions[test], np.tile(fitted, (int(np.sum(test)), 1)))
+            predicted, ideal = in_monitor_frame(origins[test], moved, targets[test], monitor)
+            errors.append((np.flatnonzero(test), angle_between(predicted, ideal)))
+        order = np.concatenate([indices for indices, _ in errors])
+        values = np.concatenate([value for _, value in errors])
+        angular[name] = values[np.argsort(order)]
+
+    difference = angular["canonical"] - angular["personalized"]
+    finite = np.isfinite(difference)
+    print(
+        f"    canonical    {np.nanmedian(angular['canonical']):.3f}"
+        f"    personalized {np.nanmedian(angular['personalized']):.3f}"
+    )
+    print(
+        f"    personalizing helps on {100.0 * np.mean(difference[finite] > 0):.0f}% of "
+        f"{int(np.sum(finite))} held-out frames, "
+        f"median paired change {np.median(difference[finite]):+.3f} deg"
     )
 
 

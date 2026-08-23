@@ -5424,8 +5424,29 @@ personalized   436.8     155.3         241.4
 does, and there the personalized pose wins by 10%. But 143 samples over 25
 targets is 5-6 frames per target: `pixels-rich` overfits badly enough to
 score worse than `const` in both conditions, which is the signature of a
-sample size too small to carry 14 parameters. The direction is right and the
-magnitude is plausible, but this does not establish the result.
+sample size too small to carry 14 parameters.
+
+Twenty-five per-target medians is the wrong statistic here, and it throws
+away the fact that both conditions saw the *same* frames. Angular error is
+per frame, so the comparison can be paired -- the angle between the
+predicted ray and the ideal eye-to-target ray, under each pose, on held-out
+targets. Frame difficulty then cancels:
+
+```
+canonical      3.710 deg
+personalized   3.453 deg
+personalizing helps on 64% of 143 held-out frames,
+median paired change +0.417 deg
+```
+
+64% against a coin's 50% is about 3.3 standard errors at this sample size,
+and 0.42 degrees is roughly 22 px. This is the first positive result in the
+whole head-motion investigation.
+
+Two honest caveats. The absolute level here is 3.5 degrees, far above
+production's operating point, because only a constant rotation is fitted --
+so it is not certain the gain survives at 1 degree. And it is one dataset
+from one user.
 
 ### Next
 
