@@ -5354,3 +5354,85 @@ Also worth recording: the raw neural ray is 365 px from target and the
 personally corrected ray is 67 px, against 75 px displayed. The personal
 correction is doing almost all of the work, and the benchmark's reported
 number tracks the corrected ray closely.
+
+## 2026-08-23 (continued 6) — the face model is not this user's face
+
+### Finding 30 — personalizing the solvePnP anchors halves reprojection error
+
+Head pose comes from solvePnP against six rigid anchors of MediaPipe's
+canonical mesh: nose tip, forehead, two temples, two cheeks. That mesh is
+not this user's skull, and a mismatched model does not fail loudly --
+solvePnP absorbs the difference into the pose.
+
+Personalizing the anchors by alternating pose solves with Gauss-Newton
+updates, Procrustes-aligning back onto the canonical mesh after each round
+to pin the seven-parameter gauge (`scripts/check_personal_face_model.py`),
+on the recorded image dataset:
+
+```
+                mean reprojection   correlation with |yaw|
+canonical              1.75 px               +0.59
+personalized           0.92 px               +0.25
+```
+
+It reproduces on the numeric run store, which persists the same rigid
+landmark correspondences per frame without keeping imagery, over roughly
+1150 pose-stage frames per session
+(`scripts/check_face_model_across_sessions.py`):
+
+```
+session    reprojection       yaw shift: constant / spread
+08:57      1.62 -> 0.81 px         +0.86 / 1.98 deg
+10:05      1.41 -> 0.91 px         +1.70 / 0.81 deg
+11:25      1.24 -> 0.74 px         +1.13 / 1.01 deg
+```
+
+The anchors agree across independent sessions -- the four temple and cheek
+points sit 1.5-2.1 mm from canonical with a between-session scatter of only
+0.8-1.0 mm, and the forehead 0.8 mm with 0.36 mm of scatter. That is a
+measurement of a face, not a fit to noise. The nose tip is the exception at
+3.4 mm with 2.1 mm of scatter, which is consistent with landmark 1 being the
+least stable of the six.
+
+The size is what makes this interesting. The constant part of the pose shift
+is harmless -- personal calibration is fitted after the pose and absorbs any
+fixed angular bias. The *spread* is 0.8 to 2.0 degrees of yaw, and at 52 px
+per degree on this monitor that is 40-100 px, bracketing the 65 px
+head-motion error.
+
+It also explains why every correction has failed. A pose error that varies
+with the landmark configuration -- expression, lighting, detector noise --
+is not a function of the pose value, so no correction fitted on measured
+head pose can remove it, in any space or capacity. That is exactly the wall
+Findings 26 and 29 hit. The pose has to be made right, not compensated.
+
+### Finding 31 — the gaze payoff is suggestive but not yet established
+
+The pose builds the ETH-XGaze normalization warp, so a changed pose changes
+the crop the network sees, and geometry cannot predict the network's
+response to it. Re-normalizing and re-inferring all 143 dataset frames under
+both poses, through the shipped estimator, scoring each condition with its
+own correction fitted on half the targets (`check_renormalized_gaze.py`):
+
+```
+pose             raw     const   pixels-rich
+canonical      410.6     172.1         231.8
+personalized   436.8     155.3         241.4
+```
+
+`const` is a single fitted rotation, which is what personal calibration
+does, and there the personalized pose wins by 10%. But 143 samples over 25
+targets is 5-6 frames per target: `pixels-rich` overfits badly enough to
+score worse than `const` in both conditions, which is the signature of a
+sample size too small to carry 14 parameters. The direction is right and the
+magnitude is plausible, but this does not establish the result.
+
+### Next
+
+This is the first live lead in three entries, and it is blocked on data
+rather than on analysis. What is needed is a larger image recording under
+head motion -- the same head-following condition, several hundred samples
+rather than 143 -- after which the re-inference test above becomes decisive.
+If it holds, personalization can be fitted in production from the pose
+stage's own landmarks, which are already captured and already swing every
+axis to its extreme.
