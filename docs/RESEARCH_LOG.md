@@ -4925,3 +4925,134 @@ check`/`format` clean; UI smoke-tested offscreen.
 3. The dataset capture works again (Finding 15), so image-level questions
    are reachable for the first time -- including whether the even pitch
    defect of Finding 3 is gaze-dependent, which no numeric run can answer.
+
+## 2026-08-23 (continued 3) — static accuracy arrives, and roll becomes the residual
+
+### Context
+
+Third live session of the day, the first with everything from the previous
+two rounds active at once: pooled focal length, both correction stages, the
+roll leg, tripled per-leg evidence, and the same-frames confirmation gate.
+The user also re-ran the developer dataset capture.
+
+### What landed
+
+The dataset capture completed: 143 samples, 19 MB of frames, faces, eyes
+and features, `complete: true`, zero drops. Finding 15's fix holds.
+
+The focal length was pooled for the first time -- "9 accepted estimates",
+fx/fy 1613.4/1539.1 against the previous sitting's own-fit 1783 px -- and
+static accuracy moved with it:
+
+```
+                        08-23 07:46   08-23 08:57   08-23 10:05
+calibration median         38.5 px       34.3 px       20.5 px
+calibration angular         0.82 deg      0.57 deg      0.41 deg
+still-head benchmark       79.5 px       44.1 px       27.6 px
+still-head angular          1.48 deg      —             0.52 deg
+```
+
+20.5 px is the project's own GOOD bar (median <= 20 px, P95 <= 45 px)
+reached on the calibration holdout for the first time, with P95 38.3 px.
+
+The roll leg did what the previous entry hoped: yaw/roll correlation inside
+the motion frames is now **-0.06**, against -0.92 before the leg existed
+and -0.33 on the first session that had it. The two axes are fully
+separable, and the yaw legs went to 30/28 px reported, 59/37 px held out,
+from 362/256 uncorrected.
+
+The retained-model row also did its job. The confirmation candidate scored
+92.3/243.6 px; the retained model on those same frames scored 73.4/131.9 px,
+so the candidate was correctly rejected -- and unlike every session before
+this one, the number for the model the user keeps is printed rather than
+inferred.
+
+### Finding 21 — with yaw solved, roll is what is left
+
+Regressing the shipped model's per-frame residual on the head state during
+the head-following run, target position held:
+
+```
+axis         range covered   dx per unit   dy per unit   worth in x / y
+head_roll        10.9 deg       +12.85        +16.30       140 / 177 px
+head_pitch        7.8 deg       +13.94         +3.66       109 /  28 px
+head_z           17.0 mm         +2.78         -5.00        47 /  85 px
+head_yaw         21.1 deg        +1.77         -1.29        37 /  27 px
+```
+
+Head state explains 65% of the x residual and 42% of the y. Yaw, which
+dominated everything three days ago, is now the *smallest* term per degree.
+Roll is the largest.
+
+There is a structural reason roll survives its own correction. The tilt
+legs deliberately refuse a tilt taken while the head also turns -- that
+refusal is what makes the roll coefficient identifiable at all -- and it is
+also what leaves the combined turn-and-tilt case, the one natural
+head-following actually produces, outside anything an additive basis can
+express.
+
+`basis_order=3` adds the three rotation-by-rotation products on top of the
+piecewise-linear basis. What makes them estimable is the incidental
+coupling the captures do contain: the yaw legs sit at roll -6 and +5
+degrees, one tilt leg at yaw +5. Measured on the two sessions with a roll
+leg:
+
+```
+basis             held-out worst leg    still-head    head-following
+additive               113 / 110         44.9 / 27.9    84.1 / 75.6
+rotation pairs          99 / 110         45.2 / 28.0    59.5 / 68.4
+all pairs (order 2)    101 / 121         46.5 / 28.3    67.4 / 77.9
+```
+
+Landed as a second candidate rather than a replacement, so the existing
+bidirectional cross-pass gate chooses between the two, and a session
+captured before the tilt legs existed simply has one candidate. Order 2
+stays out, consistent with the 2026-08-14 replay that found its quadratic
+terms overshooting 90 px four degrees from neutral.
+
+### Finding 22 — per-axis gating, refuted a second time on the metric that counts
+
+The audit keeps showing the correction adding error where there was little
+to correct: on this session, held out, `shift-down` 26 px uncorrected to
+87 px corrected, `shift-up` 13 to 36, `up` 67 to 84. The first attempt at
+silencing those states scored against the worst held-out leg and found
+nothing, which was the wrong judge -- the worst leg is always an axis with a
+real leak, never silenced.
+
+Re-scored on the benchmarks themselves
+(`scripts/check_axis_gating_on_benchmark.py`), it still does not pay: on the
+10:05 session nothing changes up to a 16 mm bar and 24 mm makes the
+head-following run worse (73.4 -> 90.3 px); on the 08:57 session an 8 mm bar
+costs both axes. Dropped for good.
+
+### Where the ratio stands
+
+```
+still head       27.6 px   0.52 deg
+head-following   73.4 px   1.22 deg   (retained model, same frames)
+ratio            2.66
+```
+
+The ratio got *worse* than the previous session's 1.88 while both absolute
+numbers improved -- still-head fell 44.1 -> 27.6 px, head-following
+82.9 -> 73.4 px. That is worth stating plainly: the target is a ratio, and
+the denominator is now very small, so the same absolute head-motion error
+reads as a larger ratio. The rotation-interaction basis is expected to take
+the numerator to roughly 68 px on this session's own data, which is 2.5x.
+
+### Verification
+
+400 tests pass (2 new: the rotation-interaction basis against a combined
+turn-and-tilt frame no leg measured, and its refusal when no roll axis was
+captured). `ruff check`/`format` clean; UI smoke-tested offscreen.
+
+### Next
+
+1. The head-following residual is now roll- and pitch-driven, and the
+   interaction basis addresses the roll half. Pitch at +13.9 px/deg in x is
+   the next term, and it is the axis whose legs are worst held out
+   (`up` 84, `down` 113 px).
+2. `head_z` carries 85 px of vertical residual over 17 mm of depth change,
+   and pitch/depth are 0.48 correlated inside the manoeuvre -- the user
+   leans in as they tilt. Worth separating.
+3. The dataset is now collectable, so the image-level questions open up.
