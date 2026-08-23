@@ -5457,3 +5457,67 @@ rather than 143 -- after which the re-inference test above becomes decisive.
 If it holds, personalization can be fitted in production from the pose
 stage's own landmarks, which are already captured and already swing every
 axis to its extreme.
+
+### Finding 32 — why this is not the personalized face shape already rejected
+
+This log already contains "Stage 2 (personalized rigid-subset face shape)
+implemented and rejected". That attempt fitted two parameters, a width and a
+depth scale, over a whole session's frames, and was rejected on the right
+metric: absolute reprojection error split by yaw band.
+
+```
+                   |yaw|<5 deg   |yaw|>20 deg
+canonical              1.40 px        1.08 px
+width-scale fit        0.52 px        1.56 px
+```
+
+It optimized for the near-frontal majority -- 1646 of 1658 frames were
+inside 20 degrees -- and paid for it exactly where head-motion accuracy is
+decided. That entry also warned that correlation with |yaw| cannot detect
+this, being scale-invariant, which is worth repeating because correlation is
+the first metric this round reported too.
+
+So the same band test was run on the anchor fit
+(`check_face_model_across_sessions.py`), and it behaves differently:
+
+```
+band          08:57 canon/personal   10:05 canon/personal   11:25 canon/personal
+|yaw| 0-5          1.66 -> 0.72           1.34 -> 0.76           1.23 -> 0.65
+|yaw| 5-12         1.73 -> 1.60           1.58 -> 1.61           1.44 -> 1.45
+|yaw| 12-20        1.47 -> 1.02           1.54 -> 1.19           0.95 -> 0.56
+|yaw| >20          1.27 -> 1.30           1.97 -> 1.30                     --
+```
+
+No band degrades materially. The extreme band is 1.27 -> 1.30 in one
+session and 1.97 -> 1.30 in the other, against the earlier attempt's clear
+1.08 -> 1.56. Two things differ: this fits free 3D anchor positions rather
+than two global scales, so it can represent an actual shape difference; and
+it fits *only pose-stage frames*, the one part of the protocol that
+deliberately visits the extremes.
+
+One honest caveat. The gain is concentrated near-frontal (1.66 -> 0.72)
+and is essentially absent at 5-12 degrees (1.73 -> 1.60), which is where
+ordinary head motion lives. Reprojection is not the quantity that matters
+either -- the pose shift is -- but this is not the clean win the mean
+suggested.
+
+### What shipped
+
+`eyetracker/vision/face_personalization.py` fits the anchors and refuses to
+when they are not identifiable: under 120 frames, under 12 degrees of yaw
+spread or 8 of pitch, any anchor moving more than 12 mm, or no reprojection
+improvement at all. `FaceModelStore` persists the measurement separately
+from the calibration profile, because a calibration is tied to a monitor and
+a camera while a face is not.
+
+The measurement is taken at the end of the pose stage and **applied from the
+next calibration**, never mid-session. Changing anchors changes every head
+pose, so it changes every normalization crop and every calibration feature
+derived from one; publishing it into a session whose model was fitted under
+the old anchors would leave that model scoring features it never saw, and
+the benchmark would report the mismatch as a regression. The calibration
+report now names the measurement and says when it takes effect.
+
+That sequencing also makes this self-testing: the next session captures
+everything under the new anchors from the first frame, and its own two
+benchmark runs score the result against the numbers in this log.

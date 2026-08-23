@@ -93,21 +93,45 @@ for path in sorted(RUNS.glob("calibration-*.npz")):
 
     angles = euler_of(canonical_poses)
     yaw = np.abs(angles[:, 0] - np.median(angles[:, 0]))
-    before = reprojection(CANONICAL, canonical_poses, observations, camera_matrix, distortion)
-    after = reprojection(anchors, poses, observations, camera_matrix, distortion)
+    before = reprojection(CANONICAL, canonical_poses, observations, camera_matrix, distortion).mean(
+        axis=1
+    )
+    after = reprojection(anchors, poses, observations, camera_matrix, distortion).mean(axis=1)
     shift = euler_of(poses) - angles
 
     print(f"\n{path.name}   {len(observations)} pose-stage frames")
     print(
         f"  reprojection {before.mean():.2f} -> {after.mean():.2f} px"
-        f"   correlation with |yaw| {np.corrcoef(yaw, before.mean(axis=1))[0, 1]:+.2f}"
-        f" -> {np.corrcoef(yaw, after.mean(axis=1))[0, 1]:+.2f}"
+        f"   correlation with |yaw| {np.corrcoef(yaw, before)[0, 1]:+.2f}"
+        f" -> {np.corrcoef(yaw, after)[0, 1]:+.2f}"
     )
     for index, axis in enumerate(("yaw", "pitch", "roll")):
         values = shift[:, index]
         print(
             f"    {axis:<6s} constant {np.median(values):+6.2f} deg"
             f"   5-95 spread {np.percentile(values, 95) - np.percentile(values, 5):5.2f} deg"
+        )
+
+    # The decisive metric, and the one an earlier attempt at this got wrong.
+    # Fitting personalized width/depth scales was rejected in this log
+    # ("Stage 2 ... implemented and rejected") because it improved the mean
+    # while making absolute error at |yaw|>20 deg worse: that fit ran on a
+    # whole session's frames, of which only 12 of 1658 were past 20 degrees,
+    # so least squares optimized for the near-frontal majority. Correlation
+    # cannot see this -- it is scale-invariant, so shrinking a flat bias
+    # raises it even when nothing pose-dependent got worse. Absolute error
+    # per band can. Fitting on pose-stage frames alone is what is supposed to
+    # avoid it, since that stage deliberately visits the extremes.
+    print(f"    {'band':<14s}{'frames':>8s}{'canonical':>11s}{'personal':>10s}")
+    bands = ((0.0, 5.0), (5.0, 12.0), (12.0, 20.0), (20.0, 999.0))
+    for low, high in bands:
+        mask = (yaw >= low) & (yaw < high)
+        if int(np.sum(mask)) < 20:
+            continue
+        label = f"|yaw| {low:.0f}-{high:.0f}" if high < 900 else f"|yaw| >{low:.0f}"
+        print(
+            f"    {label:<14s}{int(np.sum(mask)):8d}"
+            f"{before[mask].mean():11.2f}{after[mask].mean():10.2f}"
         )
     shapes.append(anchors - CANONICAL)
 

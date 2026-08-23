@@ -96,6 +96,11 @@ from eyetracker.screen.geometry import MonitorGeometry
 from eyetracker.screen.ray_intersection import intersect_gaze_ray_with_monitor
 from eyetracker.tracking.tracker import Tracker
 from eyetracker.ui.i18n import tr
+from eyetracker.vision.face_model_store import FaceModelStore
+from eyetracker.vision.face_personalization import (
+    PersonalizedAnchors,
+    personalize_rigid_anchors,
+)
 
 
 class CalibrationDialog(QDialog):
@@ -133,6 +138,7 @@ class CalibrationDialog(QDialog):
         camera_index: int = 0,
         physical_camera_anchor_mm: np.ndarray | None = None,
         camera_calibration_store: CameraCalibrationStore | None = None,
+        face_model_store: FaceModelStore | None = None,
     ) -> None:
         super().__init__(parent)
         self.language = language
@@ -146,6 +152,10 @@ class CalibrationDialog(QDialog):
             raise ValueError("physical camera anchor must contain finite XYZ millimeters")
         self.physical_camera_anchor_mm = None if anchor is None else anchor.copy()
         self.camera_calibration_store = camera_calibration_store or CameraCalibrationStore()
+        self._face_model_store = face_model_store or FaceModelStore()
+        # Measured at the end of this run, applied from the next one.
+        self.personal_face_model: PersonalizedAnchors | None = None
+        self.face_model_note = ""
         self.monitor = replace(
             monitor,
             camera_offset_mm=(monitor.camera_offset_mm if anchor is None else anchor),
@@ -307,8 +317,7 @@ class CalibrationDialog(QDialog):
         # ever consciously leaning closer/farther, defeating its purpose.
         if self.intrinsics_session.phase == "rotate":
             instruction = self._tr(
-                "Keep looking at the center dot and slowly trace one small circle with "
-                "your head."
+                "Keep looking at the center dot and slowly trace one small circle with your head."
             )
         else:
             instruction = self._tr(
@@ -1684,9 +1693,7 @@ class CalibrationDialog(QDialog):
             candidate_metrics = calculate_validation_metrics(
                 candidate_observations, self.monitor, self.all_samples
             )
-            baseline_score = (
-                baseline_metrics.median_error_px + 0.25 * baseline_metrics.p95_error_px
-            )
+            baseline_score = baseline_metrics.median_error_px + 0.25 * baseline_metrics.p95_error_px
             candidate_score = (
                 candidate_metrics.median_error_px + 0.25 * candidate_metrics.p95_error_px
             )
@@ -1875,6 +1882,7 @@ class CalibrationDialog(QDialog):
             "mouth_move_error_px": mouth_errors.get("mouth-move", math.nan),
             "mouth_expression_drift_px": mouth_drift,
         }
+        self._measure_personal_face_model()
         self.validation = ValidationSession(
             untouched_final_test_targets(self.monitor),
             settle_seconds=0.60,
@@ -1887,6 +1895,58 @@ class CalibrationDialog(QDialog):
             "Final untouched accuracy test: no result from this pass will tune the model."
         )
         self._show_instruction(self._tr("Final accuracy test"), self._message)
+
+    def _measure_personal_face_model(self) -> None:
+        """Fit this user's rigid solvePnP anchors from the pose stage's frames.
+
+        The measurement is stored but deliberately *not* applied to this
+        session. Changing the anchors changes every head pose, so it changes
+        every gaze normalization crop and every calibration feature derived
+        from one -- and this session's model was fitted under the old anchors.
+        Publishing here would leave the model scoring features it was never
+        trained on, which is exactly the mismatch the benchmark would then
+        report as a regression. It takes effect at the next calibration, which
+        captures its features under the new anchors from the start.
+
+        The pose stage is the right source: it is the only part of the
+        protocol that deliberately swings every axis, and anchors are only
+        separable from pose when the head actually turns. Landmark pixels do
+        not depend on the anchors, so the fit always solves from the canonical
+        mesh regardless of which anchors are currently active.
+        """
+        assert self.pose_benchmark is not None
+        if self._face_model_store is None:
+            return
+        intrinsics = self.tracker.pipeline.camera_intrinsics()
+        if intrinsics is None:
+            return
+        evidence = [
+            frame.sample.head_pose_evidence
+            for frame in (
+                *self.pose_benchmark.training_frames,
+                *self.pose_benchmark.held_out_frames,
+            )
+            if frame.sample.head_pose_evidence is not None
+        ]
+        if not evidence:
+            return
+        width, height = evidence[0].frame_size_px
+        scaled = intrinsics.scaled(int(width), int(height))
+        points = np.asarray([item.landmark_points_px for item in evidence], dtype=np.float64)
+        try:
+            measured = personalize_rigid_anchors(points, scaled.matrix, scaled.distortion)
+        except ValueError:
+            measured = None
+        if measured is None:
+            return
+        self._face_model_store.save(measured)
+        self.personal_face_model = measured
+        self.face_model_note = (
+            self._tr("Your face was measured for head-pose solving.")
+            + f" {self._tr('Landmark fit error')}: "
+            + f"{measured.reprojection_before_px:.2f} -> {measured.reprojection_after_px:.2f} px."
+            + f" {self._tr('It takes effect at the next calibration.')}"
+        )
 
     def _correct_sample_features(
         self,
@@ -2685,17 +2745,13 @@ class CalibrationDialog(QDialog):
                             HeadPoseCompensatedCalibrationModel.fit_from_frames(
                                 self._model,
                                 session.training_frames,
-                                np.asarray(
-                                    [session.target.x, session.target.y], dtype=np.float64
-                                ),
+                                np.asarray([session.target.x, session.target.y], dtype=np.float64),
                                 basis_order=basis_order,
                             ),
                             HeadPoseCompensatedCalibrationModel.fit_from_frames(
                                 self._model,
                                 session.held_out_frames,
-                                np.asarray(
-                                    [session.target.x, session.target.y], dtype=np.float64
-                                ),
+                                np.asarray([session.target.x, session.target.y], dtype=np.float64),
                                 basis_order=basis_order,
                             ),
                         )

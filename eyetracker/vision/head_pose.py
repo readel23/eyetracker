@@ -138,6 +138,17 @@ class SolvePnPHeadPoseEstimator(HeadPoseEstimator):
 
     def __init__(self, intrinsics: CameraIntrinsics | None = None) -> None:
         self.intrinsics = intrinsics
+        # This user's own rigid anchors, when they have been measured. The
+        # canonical mesh is an average face, and solvePnP absorbs the
+        # difference into the pose rather than reporting it -- see
+        # vision/face_personalization.py. None means the canonical mesh.
+        self.personal_model_points: np.ndarray | None = None
+
+    @property
+    def rigid_model_points(self) -> np.ndarray:
+        if self.personal_model_points is not None:
+            return self.personal_model_points
+        return self.MODEL_POINTS[self.RIGID_POINT_POSITIONS]
 
     def estimate(self, face: FaceObservation, image_size: tuple[int, int]) -> HeadPose:
         width, height = image_size
@@ -155,7 +166,7 @@ class SolvePnPHeadPoseEstimator(HeadPoseEstimator):
         # tape measurement to +0.1%; scaled by the eye-derived factor, it was
         # -12 to -19% off. Left unscaled until a scale measured from these
         # specific rigid points, not the eye corners, exists.
-        model_points = self.MODEL_POINTS[self.RIGID_POINT_POSITIONS]
+        model_points = self.rigid_model_points
         image_points = evidence_points[self.RIGID_POINT_POSITIONS]
         if self.intrinsics is None:
             focal_length = float(max(width, height))

@@ -18,6 +18,7 @@ from eyetracker.screen.geometry import MonitorGeometry
 from eyetracker.screen.projector import ScreenProjector
 from eyetracker.vision.blink_detector import BlinkDetector
 from eyetracker.vision.eye_cropper import EyeCropper
+from eyetracker.vision.head_pose import SolvePnPHeadPoseEstimator
 from eyetracker.vision.interfaces import FaceLandmarker, HeadPoseEstimator
 from eyetracker.vision.models import HeadPose, PipelineMetrics, VisionResult
 from eyetracker.vision.quality_estimator import face_image_quality_confidence, pose_confidence
@@ -270,6 +271,31 @@ class VisionPipeline:
                 maps = getattr(self.gaze_estimator, "_undistort_maps", None)
                 if isinstance(maps, dict):
                     maps.clear()
+
+    def personal_face_model(self) -> np.ndarray | None:
+        with self._calibration_lock:
+            return getattr(self.head_pose_estimator, "personal_model_points", None)
+
+    def set_personal_face_model(self, model_points: np.ndarray | None) -> None:
+        """Publish this user's measured rigid anchors to head-pose solving.
+
+        Changing these changes every head pose, and therefore every gaze
+        normalization crop and every calibration feature derived from one, so
+        a model fitted under the old anchors does not transfer. Callers must
+        treat this the way `set_camera_intrinsics` is treated: publish it
+        before a calibration captures features, never between a calibration
+        and the benchmark that scores it.
+        """
+        if not hasattr(self.head_pose_estimator, "personal_model_points"):
+            raise RuntimeError("active head-pose estimator cannot accept a personal face model")
+        if model_points is not None:
+            points = np.asarray(model_points, dtype=np.float64)
+            expected = (len(SolvePnPHeadPoseEstimator.RIGID_POINT_POSITIONS), 3)
+            if points.shape != expected or not np.all(np.isfinite(points)):
+                raise ValueError(f"personal face model must be a finite {expected} array")
+            model_points = points
+        with self._calibration_lock:
+            self.head_pose_estimator.personal_model_points = model_points
 
     @property
     def has_calibration(self) -> bool:

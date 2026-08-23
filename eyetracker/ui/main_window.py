@@ -98,6 +98,7 @@ from eyetracker.ui.quality_dashboard import (
 )
 from eyetracker.ui.replay_dialog import ReplayDialog
 from eyetracker.vision.face_landmarks import MediaPipeFaceLandmarker
+from eyetracker.vision.face_model_store import FaceModelStore
 from eyetracker.vision.geometry import rotation_matrix_to_euler_degrees
 from eyetracker.vision.head_pose import SolvePnPHeadPoseEstimator
 from eyetracker.vision.models import EyeObservation, HeadPose, VisionResult
@@ -355,6 +356,7 @@ class MainWindow(QMainWindow):
         self._migrate_v9_camera_rotation_contamination()
         self._active_geometry_context: GeometryContext | None = None
         self.camera_calibration_store = CameraCalibrationStore()
+        self._face_model_store = FaceModelStore()
         self.benchmark_history = BenchmarkHistoryStore()
         self.recorder: CsvRecorder | None = None
         self._last_recording_path: Path | None = None
@@ -670,9 +672,7 @@ class MainWindow(QMainWindow):
         self.version_label = QLabel(_running_source_version())
         self.version_label.setObjectName("muted")
         self.version_label.setStyleSheet("color: #64748b; font-family: monospace;")
-        self.version_label.setToolTip(
-            self._tr("Git commit of the currently running source tree")
-        )
+        self.version_label.setToolTip(self._tr("Git commit of the currently running source tree"))
         heading_row.addWidget(self.version_label)
         root_layout.addLayout(heading_row)
 
@@ -1449,6 +1449,14 @@ class MainWindow(QMainWindow):
                 temporal_filter,
                 ray_corrector,
             )
+            # The measured face model is published before the first frame is
+            # ever processed, so every head pose this session -- and therefore
+            # every gaze normalization crop and calibration feature -- comes
+            # from one set of anchors. Applying it mid-session would leave a
+            # calibration scoring features it was never fitted on.
+            stored_face_model = self._face_model_store.load()
+            if stored_face_model is not None:
+                pipeline.set_personal_face_model(stored_face_model.model_points)
             tracker = Tracker(CameraManager(camera_config), pipeline)
             tracker.start()
         except Exception as exc:  # noqa: BLE001 - report native startup failures
@@ -1512,9 +1520,7 @@ class MainWindow(QMainWindow):
                 f"{active_device.backend}"
             )
         if active_device is not None and active_device.exposure_locked is not None:
-            lock_label = (
-                self._tr("locked") if active_device.exposure_locked else self._tr("auto")
-            )
+            lock_label = self._tr("locked") if active_device.exposure_locked else self._tr("auto")
             self.model_status.setText(
                 f"{self.model_status.text()} · {self._tr('Exposure')}: {lock_label}"
             )
@@ -1586,6 +1592,7 @@ class MainWindow(QMainWindow):
             metric_intrinsics_available=getattr(self, "_camera_intrinsics", None) is not None,
             camera_index=int(self.camera_combo.currentData()),
             camera_calibration_store=self.camera_calibration_store,
+            face_model_store=self._face_model_store,
             physical_camera_anchor_mm=(
                 None
                 if self.automatic_geometry.isChecked() or self._active_geometry_context is None
@@ -1835,6 +1842,7 @@ class MainWindow(QMainWindow):
         ray_note = str(getattr(self._calibration_dialog, "ray_stabilization_note", ""))
         expression_note = str(getattr(self._calibration_dialog, "expression_refinement_note", ""))
         selection_note = str(getattr(self._calibration_dialog, "model_selection_note", ""))
+        face_model_note = str(getattr(self._calibration_dialog, "face_model_note", ""))
         self._quality_note = "\n".join(
             note
             for note in (
@@ -1843,6 +1851,7 @@ class MainWindow(QMainWindow):
                 expression_note,
                 pose_reuse_note,
                 pose_note,
+                face_model_note,
                 self._quality_note,
             )
             if note
