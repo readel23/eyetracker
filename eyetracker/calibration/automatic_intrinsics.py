@@ -344,7 +344,8 @@ class AutomaticIntrinsicsSession:
         self._last_timestamp = result.timestamp_unix
         yaw, pitch = self.coverage_deg
         rotation_satisfied = bool(
-            yaw >= 18.0 and pitch >= 12.0
+            yaw >= 18.0
+            and pitch >= 12.0
             and self.image_coverage[0] >= 0.05
             and self.image_coverage[1] >= 0.04
         )

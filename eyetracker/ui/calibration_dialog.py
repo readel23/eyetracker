@@ -98,6 +98,7 @@ from eyetracker.tracking.tracker import Tracker
 from eyetracker.ui.i18n import tr
 from eyetracker.vision.face_model_store import FaceModelStore
 from eyetracker.vision.face_personalization import (
+    APPLY_MEASURED_FACE_MODEL,
     PersonalizedAnchors,
     personalize_rigid_anchors,
 )
@@ -380,7 +381,11 @@ class CalibrationDialog(QDialog):
         set_face_model = getattr(self.tracker.pipeline, "set_personal_face_model", None)
         if callable(read_face_model) and callable(set_face_model):
             self._original_face_model = read_face_model()
-            stored_face = self._face_model_store.load() if self._face_model_store else None
+            stored_face = (
+                self._face_model_store.load()
+                if self._face_model_store and APPLY_MEASURED_FACE_MODEL
+                else None
+            )
             if stored_face is not None:
                 set_face_model(stored_face.model_points)
         # A previously saved candidate must not contaminate a new solve. In
@@ -1959,7 +1964,7 @@ class CalibrationDialog(QDialog):
             self._tr("Your face was measured for head-pose solving.")
             + f" {self._tr('Landmark fit error')}: "
             + f"{measured.reprojection_before_px:.2f} -> {measured.reprojection_after_px:.2f} px."
-            + f" {self._tr('It takes effect at the next calibration.')}"
+            + f" {self._tr('Measured for diagnostics only; head-pose solving still uses the standard face.')}"
         )
 
     def _correct_sample_features(

@@ -115,8 +115,7 @@ POSE_STEPS = (
     PoseStep("down", "Keep looking at the target and tilt your head slightly down."),
     PoseStep(
         "tilt-left",
-        "Keep looking at the target and tip your head so your left ear moves toward "
-        "your shoulder.",
+        "Keep looking at the target and tip your head so your left ear moves toward your shoulder.",
     ),
     PoseStep(
         "tilt-right",

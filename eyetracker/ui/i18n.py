@@ -397,7 +397,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "Rotation interaction terms were included.": "Учтены совместные повороты головы (рыскание/наклон/крен).",
         "Your face was measured for head-pose solving.": "Геометрия вашего лица измерена для определения позы головы.",
         "Landmark fit error": "Ошибка подгонки точек лица",
-        "It takes effect at the next calibration.": "Будет применено при следующей калибровке.",
+        "Measured for diagnostics only; head-pose solving still uses the standard face.": "Только для диагностики: поза головы по-прежнему считается по стандартному лицу.",
         "tilt left": "наклон влево",
         "tilt right": "наклон вправо",
         "Head-movement refinement skipped because too few reliable frames were captured.": "Уточнение при движении головы пропущено: получено слишком мало надёжных кадров.",

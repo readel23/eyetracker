@@ -99,6 +99,7 @@ from eyetracker.ui.quality_dashboard import (
 from eyetracker.ui.replay_dialog import ReplayDialog
 from eyetracker.vision.face_landmarks import MediaPipeFaceLandmarker
 from eyetracker.vision.face_model_store import FaceModelStore
+from eyetracker.vision.face_personalization import APPLY_MEASURED_FACE_MODEL
 from eyetracker.vision.geometry import rotation_matrix_to_euler_degrees
 from eyetracker.vision.head_pose import SolvePnPHeadPoseEstimator
 from eyetracker.vision.models import EyeObservation, HeadPose, VisionResult
@@ -1454,7 +1455,7 @@ class MainWindow(QMainWindow):
             # every gaze normalization crop and calibration feature -- comes
             # from one set of anchors. Applying it mid-session would leave a
             # calibration scoring features it was never fitted on.
-            stored_face_model = self._face_model_store.load()
+            stored_face_model = self._face_model_store.load() if APPLY_MEASURED_FACE_MODEL else None
             if stored_face_model is not None:
                 pipeline.set_personal_face_model(stored_face_model.model_points)
             tracker = Tracker(CameraManager(camera_config), pipeline)

@@ -227,13 +227,12 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
         # solvePnP millimeters and does not change when camera XYZ/scale is
         # refined after this pass. It also follows lateral/vertical head
         # translation in the axes the user actually sees on screen.
-        minimum_scale = np.asarray(
-            [8.0, 6.0, 0.035, 0.035, 25.0, 6.0], dtype=np.float64
-        )[: neutral.size]
+        minimum_scale = np.asarray([8.0, 6.0, 0.035, 0.035, 25.0, 6.0], dtype=np.float64)[
+            : neutral.size
+        ]
         scale = np.maximum(np.max(np.abs(deltas), axis=0), minimum_scale)
         deadzone = (
-            np.asarray([2.5, 2.0, 0.010, 0.010, 6.0, 2.0], dtype=np.float64)[: neutral.size]
-            / scale
+            np.asarray([2.5, 2.0, 0.010, 0.010, 6.0, 2.0], dtype=np.float64)[: neutral.size] / scale
         )
         # Preserve the independently validated neutral mapping exactly.  The
         # former intercept learned the center residual a second time, shifted

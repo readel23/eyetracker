@@ -52,6 +52,23 @@ MINIMUM_PITCH_SPREAD_DEG = 8.0
 # failure, so the whole fit is refused rather than partially trusted.
 MAXIMUM_DISPLACEMENT_MM = 12.0
 DEFAULT_ROUNDS = 12
+# Measured on a live session and switched off. Two back-to-back
+# calibrations, the second running on anchors fitted by the first, moved the
+# pose stage's worst head-direction error from 77 px to 485 px -- a right
+# turn alone went 97 -> 488 px -- and the head-movement refinement went from
+# passing bidirectional validation to failing it outright. Reprojection
+# improved exactly as predicted (1.49 -> 0.90 px) while gaze got far worse,
+# which is the same trap the earlier width/depth-scale attempt fell into and
+# which this log warned about: the temple and cheek landmarks track a
+# silhouette that slides across the skull as the head turns, so a rigid
+# anchor fitted to them buys reprojection by absorbing a viewing-angle
+# effect into geometry, and the pose pays for it. Reprojection is not a
+# proxy for pose accuracy.
+#
+# The fit still runs and is still reported, because the measurement itself is
+# sound and worth keeping visible. It is simply not published to head-pose
+# solving. See docs/RESEARCH_LOG.md, Finding 33.
+APPLY_MEASURED_FACE_MODEL = False
 _RIGID = SolvePnPHeadPoseEstimator.RIGID_POINT_POSITIONS
 CANONICAL_ANCHORS = SolvePnPHeadPoseEstimator.MODEL_POINTS[_RIGID]
 

@@ -307,6 +307,4 @@ class DatasetRecorder:
         }
 
     def _write_image(self, relative_path: Path, image: NDArray[np.uint8]) -> None:
-        write_image(
-            self.session_directory / relative_path, image, (cv2.IMWRITE_JPEG_QUALITY, 90)
-        )
+        write_image(self.session_directory / relative_path, image, (cv2.IMWRITE_JPEG_QUALITY, 90))
