@@ -168,3 +168,59 @@ def test_head_motion_is_left_unreported_when_too_few_frames_were_seen() -> None:
     assert np.isnan(
         with_head_motion_metrics(metrics, _motion_samples(5.0, 5.0, 4)).head_yaw_spread_deg
     )
+
+
+def test_benchmark_median_carries_a_repeat_run_band() -> None:
+    """Twenty-five targets of unequal difficulty do not pin a median.
+
+    Resampling a recorded head-following run's own targets put its median
+    anywhere from 40 to 117 px against a reported 69 px, and splitting that
+    run's frames into halves gave 50 px against 79 px
+    (docs/RESEARCH_LOG.md). Without the band, two runs differing only by
+    that get read as progress or regression.
+    """
+    monitor = MonitorGeometry.from_config(ScreenConfig())
+
+    def run(errors: np.ndarray) -> object:
+        return calculate_benchmark_metrics(
+            [
+                ValidationObservation(
+                    CalibrationTarget(300.0 + index * 40.0, 500.0, f"t{index}"),
+                    300.0 + index * 40.0 + float(error),
+                    500.0,
+                    600.0,
+                )
+                for index, error in enumerate(errors)
+            ],
+            monitor,
+        )
+
+    tight = run(np.full(25, 30.0))
+    spread = run(np.linspace(2.0, 200.0, 25))
+
+    assert tight.median_error_low_px == pytest.approx(30.0)
+    assert tight.median_error_high_px == pytest.approx(30.0)
+    assert spread.median_error_low_px < spread.median_error_px < spread.median_error_high_px
+    # A band this wide is the point: the same model measured again lands
+    # anywhere inside it.
+    assert spread.median_error_high_px - spread.median_error_low_px > 30.0
+
+
+def test_repeat_run_band_is_deterministic_and_needs_enough_targets() -> None:
+    monitor = MonitorGeometry.from_config(ScreenConfig())
+    observations = [
+        ValidationObservation(
+            CalibrationTarget(300.0 + index * 40.0, 500.0, f"t{index}"),
+            300.0 + index * 40.0 + float(error),
+            500.0,
+            600.0,
+        )
+        for index, error in enumerate(np.linspace(5.0, 120.0, 20))
+    ]
+
+    first = calculate_benchmark_metrics(observations, monitor)
+    second = calculate_benchmark_metrics(observations, monitor)
+
+    assert first.median_error_low_px == second.median_error_low_px
+    assert first.median_error_high_px == second.median_error_high_px
+    assert np.isnan(calculate_benchmark_metrics(observations[:5], monitor).median_error_low_px)

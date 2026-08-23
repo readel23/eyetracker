@@ -44,6 +44,15 @@ class BenchmarkMetrics:
     # the numbers hard to trust.
     head_yaw_spread_deg: float = float("nan")
     head_pitch_spread_deg: float = float("nan")
+    # How far the median would move if the same run were repeated. Measured
+    # by resampling this run's own targets, because 25 of them is not many
+    # and their difficulty varies: on a recorded head-following run the
+    # 10-90% band was 40-117 px around a reported 69 px, and splitting that
+    # run's frames into halves gave 50 px against 79 px
+    # (docs/RESEARCH_LOG.md). A bare number invites comparisons the
+    # measurement cannot support.
+    median_error_low_px: float = float("nan")
+    median_error_high_px: float = float("nan")
 
 
 def with_runtime_metrics(
@@ -142,6 +151,7 @@ def calculate_benchmark_metrics(
         pixel_errors.append(error_px)
         millimeter_errors.append(error_mm)
         angular_errors.append(angular_screen_error_degrees(observation, monitor))
+    low, high = _median_confidence_band(pixel_errors)
     return BenchmarkMetrics(
         mean_error_px=float(np.mean(pixel_errors)),
         median_error_px=float(np.median(pixel_errors)),
@@ -150,4 +160,21 @@ def calculate_benchmark_metrics(
         mean_error_mm=float(np.mean(millimeter_errors)),
         mean_angular_error_deg=float(np.mean(angular_errors)),
         point_count=len(observations),
+        median_error_low_px=low,
+        median_error_high_px=high,
     )
+
+
+def _median_confidence_band(errors: list[float]) -> tuple[float, float]:
+    """Resample the run's own targets to bound where its median could land.
+
+    Deterministic: the same observations always give the same band, so two
+    reports of one run never disagree with each other.
+    """
+    values = np.asarray(errors, dtype=np.float64)
+    if values.size < 8:
+        return float("nan"), float("nan")
+    generator = np.random.default_rng(20260823)
+    draws = generator.choice(values, size=(2000, values.size), replace=True)
+    medians = np.median(draws, axis=1)
+    return float(np.percentile(medians, 10)), float(np.percentile(medians, 90))

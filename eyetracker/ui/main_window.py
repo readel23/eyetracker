@@ -259,6 +259,25 @@ class MetricCard(QFrame):
         layout.addWidget(self.value)
 
 
+def _median_band_line(metrics: BenchmarkMetrics) -> str:
+    """Say how far the median could move if the run were simply repeated.
+
+    Twenty-five targets is not many and their difficulty varies. Resampling
+    a recorded head-following run's own targets put its median anywhere from
+    40 to 117 px against a reported 69 px, and splitting that same run's
+    frames into halves gave 50 px against 79 px (docs/RESEARCH_LOG.md).
+    Without the band, two runs that differ only by that get read as progress
+    or regression.
+    """
+    if not math.isfinite(metrics.median_error_low_px):
+        return ""
+    return (
+        f"Repeat-run band for the median: {metrics.median_error_low_px:.0f}"
+        f"-{metrics.median_error_high_px:.0f} px "
+        f"(10-90%, resampling this run's own targets)\n"
+    )
+
+
 def _head_motion_line(metrics: BenchmarkMetrics) -> str:
     """Say how much the head moved, so the error number can be read honestly.
 
@@ -2190,6 +2209,7 @@ class MainWindow(QMainWindow):
                 f"total latency P95: {metrics.p95_total_latency_ms:.1f} ms\n"
                 f"Capture / vision: {metrics.median_capture_fps:.1f} / "
                 f"{metrics.median_vision_fps:.1f} Hz; dropped {metrics.dropped_frames}\n"
+                f"{_median_band_line(metrics)}"
                 f"{_head_motion_line(metrics)}"
                 f"{history_note}{refinement_note}"
                 f"Mean angular error: {metrics.mean_angular_error_deg:.2f} deg"
@@ -2223,6 +2243,7 @@ class MainWindow(QMainWindow):
             f"{metrics.p95_total_latency_ms:.1f} ms\n"
             f"Capture / vision: {metrics.median_capture_fps:.1f} / "
             f"{metrics.median_vision_fps:.1f} Hz · dropped {metrics.dropped_frames}\n"
+            f"{_median_band_line(metrics)}"
             f"{_head_motion_line(metrics)}"
             f"{history_note}"
             f"{refinement_note}"
