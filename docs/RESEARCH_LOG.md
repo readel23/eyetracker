@@ -5521,3 +5521,96 @@ report now names the measurement and says when it takes effect.
 That sequencing also makes this self-testing: the next session captures
 everything under the new anchors from the first frame, and its own two
 benchmark runs score the result against the numbers in this log.
+
+## 2026-08-23 (continued 7) — the face model was applied live, and it was wrong
+
+### Finding 33 — personalized anchors inflate the yaw gain, and gaze pays 4x
+
+Two back-to-back calibrations settled it. The first ran on canonical
+anchors, measured the face, and stored it; the second loaded that
+measurement and ran entirely under it. Same protocol, same room, minutes
+apart.
+
+```
+pose stage, worst error by head direction      session 1      session 2
+                                              (canonical)   (personalized)
+centre                                             33 px         51 px
+left                                               42 px        210 px
+right                                              97 px        488 px
+up                                                 61 px        140 px
+down                                               42 px        115 px
+worst overall                                      77 px        485 px
+head-movement refinement                         applied       rejected
+```
+
+The moving benchmark came in at 175 px, the still one at 62 px. The
+refinement went from passing bidirectional two-pass validation to failing it.
+
+Re-solving each stored pose from its own landmarks confirms which anchors
+were live: session 1's poses sit 0.000 deg from a canonical re-solve,
+session 2's 0.449 deg away. The change really was applied.
+
+The mechanism is visible per leg. Comparing session 2's stored poses against
+a canonical re-solve of the same frames:
+
+```
+leg        applied yaw shift    that leg's error
+centre           +0.37 deg              51 px
+left             -1.32 deg             210 px
+right            +2.17 deg             488 px
+up      (pitch)  +1.50 deg             140 px
+down    (pitch)  -1.17 deg             115 px
+```
+
+The shift takes opposite signs on the left and right legs, so it is not a
+bias -- it is a **gain**. The personalized anchors make solvePnP report
+roughly 10-17% more yaw than it should, and the error per leg tracks the
+size of that inflation exactly.
+
+That gain then hits the pipeline twice, because the head pose both builds
+the ETH-XGaze normalization warp and de-normalizes its output. 2.17 deg of
+pose error produced about 9.4 deg of gaze error -- a 4x amplification, not
+the 1x an output-only rotation would give. Which is also the missing half of
+Finding 29: correcting the network's output could never reach this, because
+half the damage is done to its input.
+
+### Why reprojection said the opposite
+
+Reprojection improved exactly as predicted, 1.49 -> 0.90 px, while gaze got
+six times worse. The two are not the same quantity and this is the clearest
+demonstration of it in the whole log.
+
+The reason is the failure this log already named when the width/depth-scale
+attempt was rejected: the temple and cheek landmarks are **silhouette**
+points. On a rounded skull the visible edge slides across the surface as the
+head turns, so it appears to move *less* than a truly rigid point would. A
+rigid fit forced to explain that reduced apparent motion has only one lever
+-- move the anchors -- and the solution it finds is the one that makes
+solvePnP read more rotation from less image motion. It buys reprojection by
+distorting the rotation gain, and the residual never notices, because the
+residual is what it optimized.
+
+This is not a parameterization problem, so it does not motivate another
+attempt with a different one. Free 3D anchors failed the same way two global
+scales did. **Any** rigid fit to sliding silhouette landmarks will trade
+rotation gain for reprojection. Fixing it needs landmarks that are not
+silhouettes, or a model that knows the silhouette moves.
+
+The band test run beforehand did not catch this, and it is worth being
+precise about why: it showed only that reprojection did not get worse at
+extreme yaw. Reprojection cannot see a rotation-gain error at all -- the
+whole point is that the gain error is what *minimizes* reprojection. There
+was no way to know without applying it, which is the argument for having
+shipped it disabled-by-default behind a live comparison rather than enabled.
+
+### What changed
+
+`APPLY_MEASURED_FACE_MODEL = False`. The fit still runs each calibration and
+is still reported, because the underlying mismatch is real and the
+measurement is sound; it is simply never published to head-pose solving. Any
+stored `face_model.json` is inert.
+
+Findings 30 and 31 stand as measurements and fall as a fix. The 64%
+paired-frame improvement in Finding 31 was real on 143 frames of one
+recording and did not survive contact with a live session -- a useful
+calibration of how much that kind of evidence is worth.
