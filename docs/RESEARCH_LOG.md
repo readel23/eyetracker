@@ -4528,3 +4528,174 @@ session has run against these changes yet.
    interaction, which is the one term neither correction can currently
    represent, and would give Finding 5 a proper answer instead of an
    indirect one.
+
+## 2026-08-23 — the first live session with the head-motion stack on, and what it exposed
+
+### Context
+
+User ran a fresh calibration against yesterday's changes and asked two
+things: drive the head-motion accuracy to within 10% of the still-head
+accuracy, and answer whether every axis is actually being checked.
+
+The session confirms yesterday's main fix landed. The report reads
+"head-movement refinement passed bidirectional two-pass validation and was
+applied, correction strength 100%", and the head-turn errors collapsed:
+left 398 -> 64 px, right 229 -> 56, down 209 -> 44, against the previous
+calibration. The head-following benchmark run went 174 -> 72.9 px.
+
+Two things did not improve. `pose_up_error_px` rose 76 -> 117, and lateral
+translation got much worse: `translation_right_error_px` 64 -> 212.
+
+### Finding 11 — the axis audit: five of six
+
+`scripts/check_axis_coverage.py`. Yaw, pitch, and the three translation
+axes each have their own leg, their own state in the correction, and their
+own reported error that the safety gates consume. Roll had none of the
+three: no leg, no state in `HeadPoseCompensatedCalibrationModel`, no
+`pose_*_error_px` entry.
+
+It was not missing from the *capture* -- every session shows 4-11 degrees
+of roll -- but it arrives entirely as a by-product of turning the head, and
+is 0.71-0.95 correlated with yaw across all recorded sessions. So it cannot
+be separated from yaw by anything downstream. Measuring it anyway, by
+partialling yaw, pitch and target position out of the benchmark runs, gives
+slopes scattered from -36 to +18 px/deg with a median of -1.6
+(`scripts/check_roll_axis.py`): the median says small, the scatter says the
+question is unanswerable with this capture.
+
+Added a `tilt-left`/`tilt-right` leg pair whose acceptance refuses a tilt
+taken while the head also turns, its own mirrored-camera sign convention,
+roll as a sixth model state (appended last so older profiles still
+deserialize), and the two new error entries. Nothing here is validated yet
+-- there is no roll capture in existence.
+
+### Finding 12 — the ray stage was reverted on the wrong evidence
+
+Yesterday's entry reverted the relative release ceilings for
+`PoseConsistentRayCorrector` with the caveat that the deciding metric was
+measured at screen centre, where the screen-space correction is fitted, and
+so favoured it. With the new session in the set, the head-following
+benchmark answers properly. Over eight recorded pairs:
+
+```
+                  head-following        still head
+uncorrected         115 / 244 px         41 / 89 px
+screen only          79 / 175             45 / 87
+ray only             93 / 227             43 / 85
+both                 67 / 170             45 / 84
+```
+
+Both stages together beat the screen stage alone, at no static cost. On the
+new session alone the pair is worth 130 -> 58 px with head motion and
+79 -> 61 px with a still head. Ceilings restored to `max(limit, baseline)`.
+
+### Finding 13 — a 5% tolerance on a statistic that moves 45% is not a test
+
+The spatial guard added with that revert then refused the stage on exactly
+the session where it helped most. Bootstrapping the 7-9 point holdout
+explains why:
+
+```
+10-90% sampling band, P95 of nine points        x1.45
+10-90% sampling band, unpaired median ratio      0.22
+10-90% sampling band, paired per-target delta    0.09
+```
+
+The guard compared two independently summarized scores and rejected on a
+5% P95 change. That statistic moves 45% under resampling alone, so the
+guard was a coin flip. Both models score the *same* targets, so the right
+comparison is paired: `paired_holdout_error_changes` returns the per-target
+difference, which cancels the target-to-target difficulty that dominates
+both summaries and is 2.4x more sensitive on identical data. The guard now
+bounds the median per-target cost at 20% or 8 px, outside the measured
+noise band and still refusing by a wide margin the regressions actually
+observed (a recorded 28 -> 48 px case).
+
+The same 5% P95 clause exists in `should_accept_pose_refinement` and is
+presumably misfiring the same way. Not changed here -- it wants its own
+measurement of what it costs.
+
+### Finding 14 — the correction had run out of evidence, not out of model
+
+In sample the correction removes nearly the whole leak; on the opposite
+pass it removes about half. Two candidate explanations, both tested and
+refuted:
+
+* **ridge strength.** Swept 0.08 to 4.0 against the held-out per-leg error
+  (`scripts/check_pose_generalization.py`): 0.08 and 0.25 are equal best,
+  higher is monotonically worse. Not the lever.
+* **too many free parameters.** A physically paired basis, keeping only
+  terms with a mechanism (yaw and horizontal head position drive x, pitch
+  and vertical drive y, depth drives both) and dropping the cross-axis
+  terms, is *worse*: worst leg 139 px against 92 px unrestricted
+  (`scripts/check_pose_axis_pairing.py`). The camera is tilted and
+  off-axis, so the cross terms are real.
+
+The actual answer is that the target does not repeat.
+`scripts/check_leak_stability.py`: the same leg, measured twice per session
+minutes apart with no correction at all, lands a median 51 px apart --
+against a held-out residual of 66 px, the same order. And splitting one leg
+into its first and second half puts those 70 px apart, *more* than the
+pass-to-pass gap, which is what averaging noise looks like when each half
+carries half the frames. Sweeping the block length:
+
+```
+frames per block   2     3     4     5     6     8    10
+median gap px     109    96    85    83    70    63    58
+gap x sqrt(k)     154   165   169   185   171   179   182
+```
+
+Flat to within 15%: the leg median's scatter is 175/sqrt(k) px noise. At
+the previous 8-sample floor a leg carried about 12 frames, so its median
+moved by ~50 px -- comparable to the entire still-head error.
+
+Capping the frames used for fitting shows what that costs the correction
+itself, scored always on the full held-out pass:
+
+```
+frames per leg used   4     6     8    12   all (~12-15)
+held-out worst leg   294   257   199   151   143  px
+```
+
+Same law, about 570/sqrt(k), and still falling steeply at the old floor.
+`collect_seconds` 0.80 -> 1.80 and `min_samples` 8 -> 24 triple the
+evidence per leg, predicting ~95 px in place of ~143, for roughly 45
+seconds of extra pose stage. A relief valve (12 s, the old eight-sample
+floor, full motion extent) keeps a user whose frames are being rejected
+from getting stuck, since nothing else ends a leg.
+
+**This is the honest ceiling statement for the 10% target.** With 12 frames
+per leg the *measurement* of head-motion accuracy carried ~50 px of scatter
+while the still-head error was ~42 px, so a 10% difference was not merely
+unachieved, it was unmeasurable. More evidence per leg is the only thing
+that moves that, and it moves as 1/sqrt(time).
+
+### Reporting
+
+Head yaw/pitch spread now appears in the benchmark history table as well as
+the result dialog. Two adjacent rows reading 79.5 px and 72.9 px look like
+one measurement repeated until the 0.6 deg and 14.2 deg beside them make it
+obvious they are not.
+
+### Verification
+
+392 tests pass (5 new: the roll leg's acceptance and sign convention, the
+six-state model and its serialization, the leg relief valve, and the paired
+holdout comparison). `ruff check`/`format` clean, UI smoke-tested offscreen.
+The roll work and the longer collection window are the two changes with no
+recorded data to validate against; everything else is replay.
+
+### Next
+
+1. A calibration on this build measures roll for the first time. The
+   `pose_tilt_*_error_px` pair and the per-axis audit will say whether
+   Finding 11's small median or its wide scatter was the truth.
+2. `should_accept_pose_refinement` still carries the 5% unpaired P95 clause
+   that Finding 13 showed is noise-dominated at this holdout size. Worth
+   converting to the paired form and measuring what it changes.
+3. `translation_right_error_px` went 64 -> 212 on the new session while the
+   rotation legs improved. The per-axis audit shows lateral translation is
+   the worst held-out axis (92 px against 54-69 for the rest), and it is
+   also the axis most confounded with yaw inside the manoeuvre. Worth its
+   own pass once the longer legs have made the measurement stable enough to
+   attribute.
