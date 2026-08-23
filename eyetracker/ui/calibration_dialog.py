@@ -630,6 +630,10 @@ class CalibrationDialog(QDialog):
                         and not accepted
                     ):
                         state = self._tr("move farther without turning")
+                    elif (
+                        self.pose_benchmark.step.key in {"tilt-left", "tilt-right"} and not accepted
+                    ):
+                        state = self._tr("tip farther without turning")
                     elif accepted and self.pose_benchmark._motion_extent_fraction() < 1.0:
                         state = self._tr("continue moving smoothly farther")
                     else:
@@ -648,6 +652,9 @@ class CalibrationDialog(QDialog):
                         translation = f", X {relative[0]:+.0f} мм, Y {relative[1]:+.0f} мм"
                     if translation:
                         translation += f", Z {relative[2]:+.0f} мм"
+                    if self.pose_benchmark.step.key in {"tilt-left", "tilt-right"}:
+                        neutral_roll = self.pose_benchmark.neutral_roll or 0.0
+                        translation = f", крен {result.head_pose.roll - neutral_roll:+.1f}°"
                     self._message = (
                         f"{instruction} Относительный поворот "
                         f"{result.head_pose.yaw - neutral_yaw:+.1f}°, наклон "
@@ -671,6 +678,8 @@ class CalibrationDialog(QDialog):
                     if self.pose_benchmark.maneuver_key == "eyes"
                     else self._tr("Mouth-expression robustness")
                     if self.pose_benchmark.maneuver_key == "mouth"
+                    else self._tr("Head-tilt robustness")
+                    if self.pose_benchmark.maneuver_key == "roll"
                     else self._tr("Head-translation robustness")
                     if self.pose_benchmark.maneuver_key.startswith("translate-")
                     else self._tr("Neutral reference")
@@ -1814,6 +1823,8 @@ class CalibrationDialog(QDialog):
             "pose_right_error_px": errors.get("right", math.nan),
             "pose_up_error_px": errors.get("up", math.nan),
             "pose_down_error_px": errors.get("down", math.nan),
+            "pose_tilt_left_error_px": errors.get("tilt-left", math.nan),
+            "pose_tilt_right_error_px": errors.get("tilt-right", math.nan),
             "translation_left_error_px": errors.get("shift-left", math.nan),
             "translation_right_error_px": errors.get("shift-right", math.nan),
             "translation_up_error_px": errors.get("shift-up", math.nan),
@@ -2601,7 +2612,11 @@ class CalibrationDialog(QDialog):
                 "Head-movement refinement skipped because too few reliable frames were captured."
             )
             return baseline_errors, baseline_drifts
-        if session.yaw_convention_conflict or session.pitch_convention_conflict:
+        if (
+            session.yaw_convention_conflict
+            or session.pitch_convention_conflict
+            or session.roll_convention_conflict
+        ):
             # "left"/"up" infer the sign of a positive excursion from
             # whatever the user did during that specific instruction, since
             # there is no independent way to confirm they moved the

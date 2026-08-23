@@ -66,6 +66,8 @@ class CalibrationMetrics:
     pose_right_error_px: float = float("nan")
     pose_up_error_px: float = float("nan")
     pose_down_error_px: float = float("nan")
+    pose_tilt_left_error_px: float = float("nan")
+    pose_tilt_right_error_px: float = float("nan")
     translation_left_error_px: float = float("nan")
     translation_right_error_px: float = float("nan")
     translation_up_error_px: float = float("nan")

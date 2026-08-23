@@ -15,6 +15,7 @@ _HEAD_PITCH = FEATURE_NAMES.index("head_pitch")
 _FACE_X = FEATURE_NAMES.index("face_center_x_normalized")
 _FACE_Y = FEATURE_NAMES.index("face_center_y_normalized")
 _HEAD_Z = FEATURE_NAMES.index("head_z")
+_HEAD_ROLL = FEATURE_NAMES.index("head_roll")
 
 
 # Ridge strength for the piecewise-linear pose basis, in standardized state
@@ -58,14 +59,14 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
         )
         self.comparison_results = list(getattr(base_model, "comparison_results", []))
         if (
-            self.neutral_pose.shape not in {(2,), (4,), (5,)}
+            self.neutral_pose.shape not in {(2,), (4,), (5,), (6,)}
             or self.pose_scale.shape != self.neutral_pose.shape
             or self.pose_lower.shape != self.neutral_pose.shape
             or self.pose_upper.shape != self.neutral_pose.shape
             or self.pose_deadzone.shape != self.neutral_pose.shape
             or np.any(self.pose_deadzone < 0.0)
             or self.coefficients.shape
-            not in {(3, 2), (5, 2), (8, 2), (9, 2), (11, 2), (19, 2), (26, 2)}
+            not in {(3, 2), (5, 2), (8, 2), (9, 2), (11, 2), (13, 2), (19, 2), (26, 2)}
         ):
             raise ValueError("invalid head-pose compensation parameters")
 
@@ -125,6 +126,7 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
                     features[_FACE_X],
                     features[_FACE_Y],
                     features[_HEAD_Z],
+                    features[_HEAD_ROLL],
                 ],
                 dtype=np.float64,
             )
@@ -140,6 +142,10 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
             "near",
             "far",
         )
+        roll_keys = (
+            "tilt-left",
+            "tilt-right",
+        )
         required = set(rotation_keys)
         if not required.issubset(grouped) or any(len(grouped[key]) < 2 for key in required):
             raise ValueError("pose compensation requires all five head directions")
@@ -152,8 +158,20 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
             and set(depth_keys).issubset(grouped)
             and all(len(grouped[key]) >= 2 for key in depth_keys)
         )
+        # Roll rides last in the state vector so every previously written
+        # profile keeps deserializing from its own prefix. It is only enabled
+        # once depth is, which the protocol guarantees (the tilt legs sit
+        # between the rotation and translation blocks), and which keeps the
+        # active state a contiguous prefix rather than a sparse selection.
+        use_roll = (
+            use_depth
+            and set(roll_keys).issubset(grouped)
+            and all(len(grouped[key]) >= 2 for key in roll_keys)
+        )
         active_keys = (
-            (*rotation_keys, *translation_keys, *depth_keys)
+            (*rotation_keys, *roll_keys, *translation_keys, *depth_keys)
+            if use_roll
+            else (*rotation_keys, *translation_keys, *depth_keys)
             if use_depth
             else (*rotation_keys, *translation_keys)
             if use_translation
@@ -168,8 +186,12 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
             rows.append(np.median(poses, axis=0))
         pose_rows = np.asarray(rows, dtype=np.float64)
         deltas = pose_rows - neutral
-        if use_depth:
+        if use_roll:
             pass
+        elif use_depth:
+            pose_rows = pose_rows[:, :5]
+            neutral = neutral[:5]
+            deltas = pose_rows - neutral
         elif use_translation:
             pose_rows = pose_rows[:, :4]
             neutral = neutral[:4]
@@ -182,10 +204,13 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
         # solvePnP millimeters and does not change when camera XYZ/scale is
         # refined after this pass. It also follows lateral/vertical head
         # translation in the axes the user actually sees on screen.
-        minimum_scale = np.asarray([8.0, 6.0, 0.035, 0.035, 25.0], dtype=np.float64)[: neutral.size]
+        minimum_scale = np.asarray(
+            [8.0, 6.0, 0.035, 0.035, 25.0, 6.0], dtype=np.float64
+        )[: neutral.size]
         scale = np.maximum(np.max(np.abs(deltas), axis=0), minimum_scale)
         deadzone = (
-            np.asarray([2.5, 2.0, 0.010, 0.010, 6.0], dtype=np.float64)[: neutral.size] / scale
+            np.asarray([2.5, 2.0, 0.010, 0.010, 6.0, 2.0], dtype=np.float64)[: neutral.size]
+            / scale
         )
         # Preserve the independently validated neutral mapping exactly.  The
         # former intercept learned the center residual a second time, shifted
@@ -277,8 +302,10 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
         state_indices = [_HEAD_YAW, _HEAD_PITCH]
         if self.neutral_pose.size >= 4:
             state_indices.extend((_FACE_X, _FACE_Y))
-        if self.neutral_pose.size == 5:
+        if self.neutral_pose.size >= 5:
             state_indices.append(_HEAD_Z)
+        if self.neutral_pose.size == 6:
+            state_indices.append(_HEAD_ROLL)
         poses = values[:, state_indices]
         standardized = np.clip(
             np.sign((poses - self.neutral_pose) / self.pose_scale)
@@ -294,6 +321,7 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
             (8, 2),
             (9, 2),
             (11, 2),
+            (13, 2),
             (19, 2),
             (26, 2),
         }:

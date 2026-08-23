@@ -165,7 +165,9 @@ class QualityDashboardDialog(QDialog):
             f"{translate('left')} {metrics.pose_left_error_px:.0f} px · "
             f"{translate('right')} {metrics.pose_right_error_px:.0f} px · "
             f"{translate('up')} {metrics.pose_up_error_px:.0f} px · "
-            f"{translate('down')} {metrics.pose_down_error_px:.0f} px"
+            f"{translate('down')} {metrics.pose_down_error_px:.0f} px · "
+            f"{translate('tilt left')} {metrics.pose_tilt_left_error_px:.0f} px · "
+            f"{translate('tilt right')} {metrics.pose_tilt_right_error_px:.0f} px"
         )
         pose_errors.setObjectName("muted")
         pose_errors.setAlignment(Qt.AlignmentFlag.AlignCenter)
