@@ -74,6 +74,7 @@ from eyetracker.calibration.validation import (
     ValidationSession,
     calculate_validation_metrics,
     observations_for_model,
+    paired_holdout_error_changes,
 )
 from eyetracker.gaze.geometry import gaze_vector_to_angles
 from eyetracker.gaze.models import GazeRay
@@ -104,10 +105,8 @@ class CalibrationDialog(QDialog):
     _RAW_MEDIAN_LIMIT_PX = RAW_MEDIAN_LIMIT_PX
     _RAW_P95_LIMIT_PX = RAW_P95_LIMIT_PX
     # Ceilings on how much pose-dependent spread the stabilized physical ray
-    # may still carry. They currently refuse this stage on every recorded
-    # session; making them relative to the uncorrected ray admits it but does
-    # not improve the end-to-end result (docs/RESEARCH_LOG.md,
-    # scripts/check_full_stabilization_replay.py).
+    # may still carry, applied relative to the uncorrected ray by
+    # `stabilization_is_safe` so they cannot refuse an improvement outright.
     _POSE_P95_LIMIT_PX = 180.0
     _POSE_STAGE_LIMIT_PX = 140.0
     _MODEL_REQUIRED_GAIN = 0.10
@@ -2020,8 +2019,8 @@ class CalibrationDialog(QDialog):
                 frame.sample for frame in self.pose_benchmark.training_frames
             ]
 
-    def _stabilized_holdout_metrics(self, corrector: RayCorrector) -> CalibrationMetrics | None:
-        """Score the untouched spatial holdout as if `corrector` were applied.
+    def _stabilized_holdout_regression_px(self, corrector: RayCorrector) -> float | None:
+        """How much static accuracy the stabilization would cost, per target.
 
         `_decide_ray_stabilization` judges a candidate only on how much
         pose-dependent spread it removes from the held-centre motion frames.
@@ -2030,6 +2029,15 @@ class CalibrationDialog(QDialog):
         corrected ray and the screen mapper is refitted on the result.
         Replaying that refit here, against the holdout the mapper has not yet
         consumed, makes the trade visible before it is committed.
+
+        The comparison is *paired*: both models score the same 7-9 targets, so
+        the answer is the median per-target change rather than the difference
+        of two separately summarized scores. On this holdout size that matters
+        -- bootstrapping the recorded sessions puts the 10-90% sampling band
+        of an unpaired median ratio at 0.22 against 0.09 paired, and the P95
+        of nine points moves by a factor of 1.45 on resampling alone, so a
+        5% unpaired P95 tolerance was rejecting good candidates at random
+        (docs/RESEARCH_LOG.md).
 
         Returns None when there is nothing independent left to measure
         against, in which case the caller keeps the motion-only decision.
@@ -2060,7 +2068,10 @@ class CalibrationDialog(QDialog):
             return None
         if len(observations) < 5:
             return None
-        return calculate_validation_metrics(observations, self.monitor, spatial)
+        changes = paired_holdout_error_changes(self.validation.observations, observations)
+        if changes.size < 5:
+            return None
+        return float(np.median(changes))
 
     def _reselect_screen_model_after_ray_update(self) -> None:
         """Select the 2D mapper again after its physical inputs have changed."""
@@ -2328,24 +2339,20 @@ class CalibrationDialog(QDialog):
                 > max(forward_selection[1], reverse_training[1]) * 1.10
             ):
                 raise ValueError("combined ray correction failed the cross-pass bound")
-            spatial_candidate = self._stabilized_holdout_metrics(combined)
-            if spatial_candidate is not None and self._validation_metrics is not None:
-                # Same shape and tolerance as the head-movement refinement's
-                # own spatial guard (`should_accept_pose_refinement`): a
-                # robustness gain may cost a small, bounded amount of static
-                # accuracy, never an unbounded one.
-                baseline_score = (
-                    self._validation_metrics.median_error_px
-                    + 0.25 * self._validation_metrics.p95_error_px
-                )
-                candidate_score = (
-                    spatial_candidate.median_error_px + 0.25 * spatial_candidate.p95_error_px
-                )
-                if (
-                    not math.isfinite(candidate_score)
-                    or candidate_score > max(baseline_score * 1.07, baseline_score + 8.0)
-                    or spatial_candidate.p95_error_px > self._validation_metrics.p95_error_px * 1.05
-                ):
+            spatial_cost = self._stabilized_holdout_regression_px(combined)
+            if spatial_cost is not None and self._validation_metrics is not None:
+                # A robustness gain may cost a small, bounded amount of static
+                # accuracy, never an unbounded one. The bar has to clear the
+                # holdout's own sampling noise or it rejects at random: the
+                # paired per-target median has a measured 10-90% bootstrap
+                # band of about 0.09 of the baseline median on 7-9 points,
+                # so roughly +-3 px on a typical 35 px holdout. 20%/8 px sits
+                # comfortably outside that while still refusing the
+                # regressions actually observed (a recorded 28 -> 48 px case
+                # is refused by a wide margin). Thin evidence for the exact
+                # value; a parameter to re-measure, not a constant.
+                allowed = max(self._validation_metrics.median_error_px * 0.20, 8.0)
+                if not math.isfinite(spatial_cost) or spatial_cost > allowed:
                     raise ValueError("ray stabilization regressed the spatial holdout")
             self._apply_ray_corrector_to_captured_data(combined)
             stages: tuple[RayCorrector, ...] = (

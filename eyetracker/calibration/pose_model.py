@@ -17,6 +17,16 @@ _FACE_Y = FEATURE_NAMES.index("face_center_y_normalized")
 _HEAD_Z = FEATURE_NAMES.index("head_z")
 
 
+# Ridge strength for the piecewise-linear pose basis, in standardized state
+# units. Ten coefficients per output axis are fitted from about ten legs'
+# worth of genuinely independent information, so this is the main control
+# over how much of the in-sample fit survives to an independent pass.
+# Swept against the held-out per-leg error in
+# scripts/check_pose_generalization.py.
+_REGULARIZATION_STRENGTH_ORDER_1 = 0.08
+_REGULARIZATION_STRENGTH_ORDER_2 = 0.03
+
+
 class HeadPoseCompensatedCalibrationModel(CalibrationModel):
     """Bounded additive correction learned from held-target head motion.
 
@@ -220,7 +230,11 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
                 sample_states[:, column] ** 2 for column in range(sample_states.shape[1])
             )
         pose_basis = np.column_stack(basis_columns)
-        regularization_strength = 0.03 if basis_order == 2 else 0.08
+        regularization_strength = (
+            _REGULARIZATION_STRENGTH_ORDER_2
+            if basis_order == 2
+            else _REGULARIZATION_STRENGTH_ORDER_1
+        )
         regularization = np.eye(pose_basis.shape[1], dtype=np.float64) * regularization_strength
         weights = np.asarray(stage_weights, dtype=np.float64)
         weights *= len(weights) / np.sum(weights)

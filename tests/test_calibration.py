@@ -40,6 +40,7 @@ from eyetracker.calibration.validation import (
     ValidationObservation,
     ValidationSession,
     calculate_validation_metrics,
+    paired_holdout_error_changes,
 )
 from eyetracker.config import ScreenConfig
 from eyetracker.gaze.models import GazePrediction, GazeRay
@@ -444,7 +445,9 @@ def test_dense_grid_edge_margin_is_physically_equal_on_both_axes() -> None:
     xs = sorted({point.x for point in dense})
     ys = sorted({point.y for point in dense})
     left_margin_mm = xs[0] / monitor.pixel_width * monitor.physical_width_mm
-    right_margin_mm = (monitor.pixel_width - xs[-1]) / monitor.pixel_width * monitor.physical_width_mm
+    right_margin_mm = (
+        (monitor.pixel_width - xs[-1]) / monitor.pixel_width * monitor.physical_width_mm
+    )
     top_margin_mm = ys[0] / monitor.pixel_height * monitor.physical_height_mm
     bottom_margin_mm = (
         (monitor.pixel_height - ys[-1]) / monitor.pixel_height * monitor.physical_height_mm
@@ -716,3 +719,39 @@ def test_validation_angular_error_includes_camera_z_offset() -> None:
 
     error_mm = 100.0 * monitor.mm_per_pixel_x
     assert metrics.mean_angular_error_deg == pytest.approx(np.degrees(np.arctan2(error_mm, 700.0)))
+
+
+def test_paired_holdout_comparison_cancels_target_difficulty() -> None:
+    """Two summary scores waste most of what a 7-9 point holdout carries.
+
+    Target-to-target difficulty dominates both summaries, so an unpaired
+    comparison only cancels it by luck. Bootstrapped over the recorded
+    sessions the paired per-target difference has a 10-90% sampling band of
+    0.09 of the baseline median against 0.22 unpaired (docs/RESEARCH_LOG.md).
+    """
+    targets = [CalibrationTarget(float(x), 500.0, f"t{x}") for x in (100, 600, 1100, 1600)]
+    # Wildly different per-target difficulty, and a uniform 6 px degradation.
+    baseline = [
+        ValidationObservation(target, target.x + offset, 500.0, 600.0)
+        for target, offset in zip(targets, (5.0, 40.0, 12.0, 90.0), strict=True)
+    ]
+    candidate = [
+        ValidationObservation(target, target.x + offset, 500.0, 600.0)
+        for target, offset in zip(targets, (11.0, 46.0, 18.0, 96.0), strict=True)
+    ]
+
+    changes = paired_holdout_error_changes(baseline, candidate)
+
+    assert changes.tolist() == pytest.approx([6.0, 6.0, 6.0, 6.0])
+
+
+def test_paired_holdout_comparison_drops_targets_only_one_model_scored() -> None:
+    first = CalibrationTarget(100.0, 500.0, "shared")
+    second = CalibrationTarget(600.0, 500.0, "candidate-only")
+    baseline = [ValidationObservation(first, 110.0, 500.0, 600.0)]
+    candidate = [
+        ValidationObservation(first, 105.0, 500.0, 600.0),
+        ValidationObservation(second, 690.0, 500.0, 600.0),
+    ]
+
+    assert paired_holdout_error_changes(baseline, candidate).tolist() == pytest.approx([-5.0])

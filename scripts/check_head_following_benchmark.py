@@ -44,10 +44,14 @@ from eyetracker.calibration.validation import (
     GeometryValidationSample,
     calculate_validation_metrics,
     observations_for_model,
+    paired_holdout_error_changes,
 )
 from eyetracker.gaze.geometry import gaze_vector_to_angles
 from eyetracker.gaze.models import GazeRay
-from eyetracker.gaze.pose_consistency import PoseConsistentRayCorrector
+from eyetracker.gaze.pose_consistency import (
+    PoseConsistentRayCorrector,
+    stabilization_is_safe,
+)
 from eyetracker.screen.geometry import MonitorGeometry
 from eyetracker.screen.ray_intersection import intersect_gaze_ray_with_monitor
 
@@ -58,9 +62,11 @@ HEAD_YAW = FEATURE_NAMES.index("head_yaw")
 RAW_X = FEATURE_NAMES.index("raw_screen_x_normalized")
 RAW_Y = FEATURE_NAMES.index("raw_screen_y_normalized")
 GAZE_FIELDS = ("gaze_vector_x", "gaze_vector_y", "gaze_vector_z")
-STAGES = ("none", "live", "ray")
+STAGES = ("none", "live", "ray", "both")
 POSE_GAINS = (1.0, 0.75, 0.50, 0.375, 0.25, 0.125)
 MIN_LEAK_MM = 35.0
+RAY_GAINS = (1.0, 0.75, 0.50, 0.25)
+RELATIVE_CEILINGS = "--absolute-ceilings" not in sys.argv
 
 
 def stamp(name, prefix):
@@ -112,6 +118,67 @@ def per_target_errors(model, features, targets):
     if not errors:
         return float("nan"), float("nan")
     return float(np.median(errors)), float(np.percentile(errors, 95.0))
+
+
+class _Identity:
+    """Stand-in for a refused ray stage: leaves every direction untouched."""
+
+    @staticmethod
+    def correct_feature_direction(features, direction):
+        del features
+        return np.asarray(direction, dtype=np.float64)
+
+
+def gated_ray_corrector(train, hold, monitor):
+    """Reproduce `_decide_ray_stabilization`'s motion gate and gain choice."""
+    baseline_train = PoseConsistentRayCorrector.center_error_metrics(
+        train, monitor, use_preserved_raw=False
+    )
+    baseline_hold = PoseConsistentRayCorrector.center_error_metrics(
+        hold, monitor, use_preserved_raw=False
+    )
+    accepted = []
+    for gain in RAY_GAINS:
+        forward = PoseConsistentRayCorrector.fit_from_frames(
+            train, monitor, gain=gain, use_preserved_raw=False
+        )
+        reverse = PoseConsistentRayCorrector.fit_from_frames(
+            hold, monitor, gain=gain, use_preserved_raw=False
+        )
+        forward_metrics = PoseConsistentRayCorrector.center_error_metrics(
+            hold, monitor, forward, use_preserved_raw=False
+        )
+        reverse_metrics = PoseConsistentRayCorrector.center_error_metrics(
+            train, monitor, reverse, use_preserved_raw=False
+        )
+        if all(
+            stabilization_is_safe(
+                baseline[:3],
+                candidate[:3],
+                required_gain=0.10,
+                regression_tolerance=0.05,
+                p95_limit_px=max(180.0, baseline[1]) if RELATIVE_CEILINGS else 180.0,
+                stage_limit_px=max(140.0, baseline[2]) if RELATIVE_CEILINGS else 140.0,
+            )
+            for baseline, candidate in (
+                (baseline_hold, forward_metrics),
+                (baseline_train, reverse_metrics),
+            )
+        ):
+            score = max(forward_metrics[2], reverse_metrics[2]) + 0.35 * max(
+                forward_metrics[1], reverse_metrics[1]
+            )
+            accepted.append((score, gain))
+    if not accepted:
+        return None, 0.0
+    best = min(item[0] for item in accepted)
+    _, gain = min((item for item in accepted if item[0] <= best * 1.03 + 1.0), key=lambda i: i[1])
+    return (
+        PoseConsistentRayCorrector.fit_from_frames(
+            [*train, *hold], monitor, gain=gain, use_preserved_raw=False
+        ),
+        gain,
+    )
 
 
 def gated_pose_model(base, train_frames, hold_frames, target, holdout, monitor):
@@ -261,21 +328,24 @@ for path in sorted(RUNS.glob("calibration-*.npz")):
     if len(runs) < 2:
         continue
 
-    holdout = [
-        GeometryValidationSample(
-            CalibrationTarget(float(t[0]), float(t[1]), str(r)), f, o, d, float(c), float(dm)
-        )
-        for f, t, r, c, dm, o, d in zip(
-            data["validation_features"],
-            data["validation_targets"],
-            data["validation_regions"],
-            data["validation_confidence"],
-            data["validation_distance_mm"],
-            data["validation_gaze_origins"],
-            data["validation_gaze_directions"],
-            strict=True,
-        )
-    ]
+    def make_holdout(features, data=data):
+        return [
+            GeometryValidationSample(
+                CalibrationTarget(float(t[0]), float(t[1]), str(r)), f, o, d, float(c), float(dm)
+            )
+            for f, t, r, c, dm, o, d in zip(
+                features,
+                data["validation_targets"],
+                data["validation_regions"],
+                data["validation_confidence"],
+                data["validation_distance_mm"],
+                data["validation_gaze_origins"],
+                data["validation_gaze_directions"],
+                strict=True,
+            )
+        ]
+
+    holdout = make_holdout(data["validation_features"])
     base = stabilized_screen_factories()[FAMILY]()
     base.fit(data["training_features"], data["training_targets"], data["training_weights"])
     frames = pose_frames(data["pose_features"][pose_order])
@@ -288,9 +358,47 @@ for path in sorted(RUNS.glob("calibration-*.npz")):
     live_model, gated_gain = gated_pose_model(
         base, training_pass, selection_pass, target, holdout, monitor
     )
-    ray = PoseConsistentRayCorrector.fit_from_frames(
-        frames, monitor, gain=1.0, use_preserved_raw=False
-    )
+    ray, ray_gain = gated_ray_corrector(training_pass, selection_pass, monitor)
+    if ray is not None:
+        # `_stabilized_holdout_metrics`: refit the mapper on re-expressed
+        # spatial samples and score the not-yet-consumed holdout.
+        guard_training = corrected_features(
+            data["training_features"],
+            data["training_gaze_origins"],
+            data["training_gaze_directions"],
+            ray,
+            monitor,
+        )
+        guard_model = stabilized_screen_factories()[FAMILY]()
+        guard_model.fit(guard_training, data["training_targets"], data["training_weights"])
+        guard_holdout = make_holdout(
+            corrected_features(
+                data["validation_features"],
+                data["validation_gaze_origins"],
+                data["validation_gaze_directions"],
+                ray,
+                monitor,
+            )
+        )
+        baseline_observations = observations_for_model(holdout, base)
+        before = calculate_validation_metrics(baseline_observations, monitor)
+        changes = paired_holdout_error_changes(
+            baseline_observations, observations_for_model(guard_holdout, guard_model)
+        )
+        cost = float(np.median(changes)) if changes.size >= 5 else 0.0
+        allowed = max(before.median_error_px * 0.20, 8.0)
+        print(
+            f"{path.name} ray spatial guard: gain {ray_gain:.0%}"
+            f"  paired cost {cost:+6.1f} px  allowed {allowed:5.1f} px"
+            f"  {'ACCEPT' if cost <= allowed else 'REFUSE'}"
+        )
+        if cost > allowed:
+            ray, ray_gain = None, 0.0
+    if ray is None:
+        # The gate refused the stage, so the ray columns must show exactly what
+        # the pipeline would do without it, not an ungated candidate.
+        ray = _Identity()
+        ray_gain = 0.0
     ray_training = corrected_features(
         data["training_features"],
         data["training_gaze_origins"],
@@ -309,11 +417,29 @@ for path in sorted(RUNS.glob("calibration-*.npz")):
             monitor,
         )
     )
-    both_model = HeadPoseCompensatedCalibrationModel.fit_from_frames(
-        ray_base, ray_frames, np.asarray([target.x, target.y], np.float64), basis_order=1
+    ray_training_pass = [
+        frame for frame, i in zip(ray_frames, pose_order, strict=True) if passes[i] == "training"
+    ]
+    ray_selection_pass = [
+        frame for frame, i in zip(ray_frames, pose_order, strict=True) if passes[i] == "selection"
+    ]
+    ray_holdout = make_holdout(
+        corrected_features(
+            data["validation_features"],
+            data["validation_gaze_origins"],
+            data["validation_gaze_directions"],
+            ray,
+            monitor,
+        )
+    )
+    both_model, both_gain = gated_pose_model(
+        ray_base, ray_training_pass, ray_selection_pass, target, ray_holdout, monitor
     )
 
-    print(f"\n{path.name}")
+    print(
+        f"\n{path.name}   pose gain {gated_gain:.0%};"
+        f" ray gate {ray_gain:.0%}; pose after ray {both_gain:.0%}"
+    )
     for variant, features, targets, origins, directions in runs:
         spread = float(
             np.percentile(features[:, HEAD_YAW], 95) - np.percentile(features[:, HEAD_YAW], 5)
@@ -324,6 +450,7 @@ for path in sorted(RUNS.glob("calibration-*.npz")):
             "none": per_target_errors(base, features, targets),
             "live": per_target_errors(live_model, features, targets),
             "ray": per_target_errors(ray_base, ray_features, targets),
+            "both": per_target_errors(both_model, ray_features, targets),
         }
         rows.append((variant, spread, scores))
         print(
