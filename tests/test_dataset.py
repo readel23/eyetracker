@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from benchmarks.compare_gaze import _gaze_configuration_from_metadata
@@ -14,6 +15,7 @@ from eyetracker.calibration.features import FEATURE_NAMES
 from eyetracker.calibration.points import CalibrationTarget
 from eyetracker.calibration.profile import calibration_context_fingerprint
 from eyetracker.camera.calibration import CameraIntrinsics
+from eyetracker.compat import write_image
 from eyetracker.config import GazeConfig, ScreenConfig
 from eyetracker.dataset.recorder import DatasetRecorder, create_dataset_session
 from eyetracker.dataset.replay import load_calibration_arrays, read_dataset
@@ -121,3 +123,18 @@ def test_dataset_stop_does_not_block_after_writer_has_already_failed(tmp_path: P
     recorder.stop(complete=True)
 
     assert recorder._thread is None
+
+
+def test_dataset_images_write_to_a_non_ascii_path(tmp_path: Path) -> None:
+    """`cv2.imwrite` silently fails on paths it cannot fit in the ANSI codepage.
+
+    Every Russian-locale Windows install hits this by default -- "Документы"
+    is the standard Documents folder name -- and a real capture there ended
+    with zero written samples and a mojibake error message.
+    """
+    destination = tmp_path / "Документы" / "data" / "frames" / "000000.jpg"
+
+    write_image(destination, np.zeros((8, 8, 3), dtype=np.uint8), (cv2.IMWRITE_JPEG_QUALITY, 90))
+
+    assert destination.exists()
+    assert destination.stat().st_size > 0

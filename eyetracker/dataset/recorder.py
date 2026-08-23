@@ -15,7 +15,7 @@ from numpy.typing import NDArray
 from eyetracker.calibration.features import FEATURE_NAMES
 from eyetracker.calibration.points import CalibrationTarget
 from eyetracker.calibration.profile import geometry_fingerprint
-from eyetracker.compat import UTC
+from eyetracker.compat import UTC, write_image
 from eyetracker.screen.geometry import MonitorGeometry
 from eyetracker.vision.models import VisionResult
 
@@ -307,6 +307,6 @@ class DatasetRecorder:
         }
 
     def _write_image(self, relative_path: Path, image: NDArray[np.uint8]) -> None:
-        destination = self.session_directory / relative_path
-        if not cv2.imwrite(str(destination), image, [cv2.IMWRITE_JPEG_QUALITY, 90]):
-            raise OSError(f"could not write dataset image {destination}")
+        write_image(
+            self.session_directory / relative_path, image, (cv2.IMWRITE_JPEG_QUALITY, 90)
+        )
