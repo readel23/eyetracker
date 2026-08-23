@@ -5301,3 +5301,56 @@ or in the normalization that feeds it. Finding 25 already showed the raw
 neural ray degrades only on moving runs. The numeric run store cannot reach
 that; the recorded image datasets can, and now write correctly on this
 machine. That is the only open lead left.
+
+### Finding 29 — the correction space does not matter either
+
+Finding 26 left one loophole. A head-pose error enters the pipeline as a
+*rotation* of the gaze ray, because the pose is what de-normalizes the
+network's output, and a rotation reaches the screen through a plane
+intersection whose effect depends on where the eye and target are. That is
+not a linear function of head pose in pixels, so a pixel-space correction
+would floor out exactly as observed while the real cause stayed simple. The
+magnitudes fit too: one degree is 52 px here, so the 65 px head-following
+error is about 1.2 degrees, the size of a generic-face-model pose error at
+20 degrees of yaw.
+
+Tested by correcting the raw neural ray directly, all forms carrying the
+same head-pose information, fitted on half the targets and scored on the
+other half (`scripts/check_angular_correction_space.py`):
+
+```
+                 none   pixels   pixels-rich   rotation   angular
+median          365.4     65.3          58.6      111.4      58.8
+```
+
+`angular` is a rotation vector linear in pose (12 parameters) and does beat
+the production-shaped `pixels` form (8). But `pixels-rich`, the same pixel
+form given the three rotation products to match capacity (14), lands on
+58.6 against angular's 58.8. The advantage was parameter count, not
+geometry.
+
+Two different model families, in two different spaces, stop at the same
+number. Together with the 66 px floor of Finding 26 that is as clear as this
+kind of evidence gets: **whatever head pose knows about this error has been
+extracted.** No further work on the pose correction is worth doing.
+
+Note this does not clear head pose itself. The angular test corrects the
+network's *output*. A wrong pose also corrupts its *input*, because the
+normalization warp is built from the pose -- the crop is rotated and scaled
+by it. That error is nonlinear in a way no output-space correction can
+undo, and the numeric run store cannot reach it. The recorded image dataset
+can.
+
+### Dataset check
+
+`datasets/session_20260823_101118` is usable: 143 samples over 25 targets,
+36 degrees of yaw, 16 of roll, 10 of pitch, with full frames, face and eye
+crops, 478 landmarks in pixels and the solvePnP rotation and translation
+vectors stored per frame. `data/session_20260823_090219` is empty -- it was
+recorded before the non-ASCII path fix -- so there is one image dataset, and
+it is the head-following condition, which is the one that matters.
+
+Also worth recording: the raw neural ray is 365 px from target and the
+personally corrected ray is 67 px, against 75 px displayed. The personal
+correction is doing almost all of the work, and the benchmark's reported
+number tracks the corrected ray closely.
