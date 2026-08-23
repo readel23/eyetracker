@@ -155,6 +155,7 @@ class CalibrationDialog(QDialog):
         self._face_model_store = face_model_store or FaceModelStore()
         # Measured at the end of this run, applied from the next one.
         self.personal_face_model: PersonalizedAnchors | None = None
+        self._original_face_model: np.ndarray | None = None
         self.face_model_note = ""
         self.monitor = replace(
             monitor,
@@ -369,6 +370,19 @@ class CalibrationDialog(QDialog):
         # Never fit a 2D screen mapper on top of a stale mapper. The two
         # physical anchors below operate directly on the neural ray.
         self.tracker.pipeline.set_calibration_model(None)
+        # Publish the face measured by a previous run here, before this one
+        # captures a single feature, so the whole calibration is solved
+        # against one set of anchors. Doing it any later would fit a model on
+        # features from a pose that then changed underneath it. Restored in
+        # `reject` if the user abandons the run, since the profile still in
+        # memory belongs to the anchors that were active before.
+        read_face_model = getattr(self.tracker.pipeline, "personal_face_model", None)
+        set_face_model = getattr(self.tracker.pipeline, "set_personal_face_model", None)
+        if callable(read_face_model) and callable(set_face_model):
+            self._original_face_model = read_face_model()
+            stored_face = self._face_model_store.load() if self._face_model_store else None
+            if stored_face is not None:
+                set_face_model(stored_face.model_points)
         # A previously saved candidate must not contaminate a new solve. In
         # automatic mode this is explicitly provisional geometry; in manual
         # mode it is the separately measured mount supplied by the user.
@@ -3228,4 +3242,7 @@ class CalibrationDialog(QDialog):
             set_ray_corrector = getattr(self.tracker.pipeline, "set_ray_corrector", None)
             if callable(set_ray_corrector):
                 set_ray_corrector(self._original_ray_corrector)
+            set_face_model = getattr(self.tracker.pipeline, "set_personal_face_model", None)
+            if callable(set_face_model):
+                set_face_model(self._original_face_model)
         super().reject()
