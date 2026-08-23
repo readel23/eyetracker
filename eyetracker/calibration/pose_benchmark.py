@@ -621,8 +621,25 @@ class PoseRobustnessSession:
         # just this reasoning by analogy -- same caveat as the main session's
         # own doubling.
         settle_seconds: float = 0.50,
-        collect_seconds: float = 0.80,
-        min_samples: int = 8,
+        # Each leg's error is summarized by the median of its accepted frames,
+        # and that median is the noisiest thing in this whole stage. Measured
+        # over the recorded sessions, its scatter follows 175/sqrt(k) px for k
+        # accepted frames, and the correction's own held-out worst-leg error
+        # follows the same law at roughly 570/sqrt(k) px:
+        #
+        #     frames per leg   4     6     8    12   (all, ~12-15)
+        #     held-out worst  294   257   199   151   143  px
+        #
+        # At the previous 8-sample floor a leg carried about 12 frames, so the
+        # correction was being fitted against a target whose own repeat
+        # measurement moved by ~50 px -- comparable to the entire still-head
+        # error. Neither ridge strength nor a physically paired basis closed
+        # that gap (scripts/check_pose_generalization.py,
+        # check_pose_axis_pairing.py); only more evidence per leg does. Tripling
+        # it predicts ~95 px in place of ~143. The cost is roughly 45 seconds
+        # of extra pose stage, which is the honest price of the accuracy.
+        collect_seconds: float = 1.80,
+        min_samples: int = 24,
         min_confidence: float = CALIBRATION_FRAME_MIN_CONFIDENCE,
         prior_center_motion_samples: Sequence[CalibrationSample] = (),
     ) -> None:
@@ -923,6 +940,9 @@ class PoseRobustnessSession:
     # leg's extreme without ever having reached the opposite one. The flag is
     # derived rather than latched, so a late genuine excursion clears it.
     _CONFLICT_CONTRADICTING_FRAMES = 60
+    # Relief valve for a leg that cannot reach `min_samples`; see `update`.
+    _RELIEF_SECONDS = 12.0
+    _RELIEF_MIN_SAMPLES = 8
 
     def accepts(
         self,
@@ -1190,7 +1210,20 @@ class PoseRobustnessSession:
             else:
                 self._last_capture_status = rejection
         elapsed = current_time - self._phase_started
-        if (
+        # Tripling `min_samples` to steady each leg's median also triples the
+        # exposure to a leg that simply cannot reach it -- a user whose frames
+        # are being rejected for confidence or blink has no way out, since
+        # nothing else ends a leg. Past this relief window a leg that has
+        # covered its full motion extent and gathered the old eight-sample
+        # floor is accepted rather than leaving the user stuck; its median is
+        # noisier, and the cross-pass gates that consume it already refuse a
+        # correction built on evidence that does not reproduce.
+        relieved = (
+            elapsed >= self._RELIEF_SECONDS
+            and len(self._points) >= self._RELIEF_MIN_SAMPLES
+            and self._motion_extent_fraction() >= 1.0
+        )
+        if relieved or (
             elapsed >= self.collect_seconds
             and len(self._points) >= self.min_samples
             and self._motion_extent_fraction() >= 1.0

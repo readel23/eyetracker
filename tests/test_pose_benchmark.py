@@ -1166,3 +1166,42 @@ def test_tilt_confirmation_flags_a_conflict_only_when_the_second_leg_never_tips_
         stuck.accepts(0.0, 0.0, roll=9.0)
 
     assert stuck.roll_convention_conflict
+
+
+def test_a_leg_that_cannot_reach_the_sample_target_is_released_not_stuck() -> None:
+    """Nothing else ends a leg, so the sample target must have a way out.
+
+    Raising it from 8 to 24 steadies each leg's median -- the correction's
+    held-out worst-leg error follows 570/sqrt(frames) px (docs/RESEARCH_LOG.md)
+    -- but it also triples how long a user whose frames keep getting rejected
+    would sit on one instruction with no escape.
+    """
+    session = PoseRobustnessSession(MonitorGeometry.from_config(ScreenConfig()), settle_seconds=0.0)
+    session.neutral_pose = (0.0, 0.0)
+    session.neutral_roll = 0.0
+    session.neutral_translation = (0.0, 0.0, 600.0)
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "left"
+    )
+    session.settling = False
+    started = session._phase_started
+
+    def turn(sequence: int, now: float) -> None:
+        session.update(
+            replace(
+                _vision_result(sequence),
+                head_pose=HeadPose(yaw=-12.0, pitch=0.0, tz=600.0, confidence=1.0),
+            ),
+            now=now,
+        )
+
+    for index in range(session._RELIEF_MIN_SAMPLES):
+        turn(index + 1, started + 0.1 * (index + 1))
+    assert session.step.key == "left"
+    assert len(session._points) == session._RELIEF_MIN_SAMPLES
+    assert session._RELIEF_MIN_SAMPLES < session.min_samples
+
+    # Still short of min_samples, but well past the relief window.
+    turn(500, started + PoseRobustnessSession._RELIEF_SECONDS + 1.0)
+
+    assert session.step.key != "left"
