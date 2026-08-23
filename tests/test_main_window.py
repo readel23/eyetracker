@@ -15,6 +15,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QScrollArea
 
 from eyetracker.calibration.benchmark import BenchmarkMetrics
+from eyetracker.calibration.benchmark_refinement import should_accept_refinement_confirmation
 from eyetracker.calibration.features import FEATURE_NAMES
 from eyetracker.calibration.points import CalibrationTarget
 from eyetracker.calibration.validation import GeometryValidationSample
@@ -71,12 +72,12 @@ def _benchmark_samples(monitor: MonitorGeometry) -> list[GeometryValidationSampl
     return samples
 
 
-def _benchmark_metrics(median: float) -> BenchmarkMetrics:
+def _benchmark_metrics(median: float, p95: float | None = None) -> BenchmarkMetrics:
     return BenchmarkMetrics(
         mean_error_px=median,
         median_error_px=median,
         p90_error_px=median,
-        p95_error_px=median,
+        p95_error_px=median if p95 is None else p95,
         mean_error_mm=0.0,
         mean_angular_error_deg=0.0,
         point_count=9,
@@ -372,7 +373,9 @@ def test_rejected_candidate_leaves_the_kept_model_scored_on_the_same_frames(
     restored = _ConstantModel(offset=12.0)
     samples = _benchmark_samples(monitor)
 
-    note = window._score_restored_model(restored, samples, monitor, _benchmark_metrics(90.0))
+    scored = window._score_model_on_samples(restored, samples, monitor)
+    assert scored is not None
+    note = window._record_retained_model_score(restored, monitor, scored, _benchmark_metrics(90.0))
 
     assert "The model you keep" in note
     assert "the candidate scored 90.0" in note
@@ -381,3 +384,26 @@ def test_rejected_candidate_leaves_the_kept_model_scored_on_the_same_frames(
     assert records[0]["metrics"]["median_error_px"] == pytest.approx(12.0, abs=0.5)
     window.close()
     app.processEvents()
+
+
+def test_confirmation_gate_compares_both_models_on_the_same_frames() -> None:
+    """The two runs of a pair are not the same measurement.
+
+    Across the recorded pairs the standard grid holds the head under 1 degree
+    of yaw while the shifted confirmation covers 12-27, which alone lifts P95
+    from 70-133 px to 140-378 px. Judging the candidate's moving-head P95
+    against the standard run's still-head P95 fires the tail clause on the
+    head moving, and rejected four of nine recorded candidates that the
+    same-frames baseline accepts -- one of them scoring 54/143 px where the
+    retained model scored 83/170 px on those very frames.
+    """
+    candidate = _benchmark_metrics(53.8, p95=143.3)
+    still_head_baseline = _benchmark_metrics(44.1, p95=97.3)
+    same_frames_baseline = _benchmark_metrics(82.9, p95=169.9)
+
+    wrong, wrong_reason = should_accept_refinement_confirmation(still_head_baseline, candidate)
+    right, _ = should_accept_refinement_confirmation(same_frames_baseline, candidate)
+
+    assert not wrong
+    assert wrong_reason == "shifted confirmation P95 regressed"
+    assert right

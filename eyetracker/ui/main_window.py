@@ -51,6 +51,7 @@ from eyetracker.calibration.profile import (
 from eyetracker.calibration.run_store import CalibrationRunStore
 from eyetracker.calibration.validation import (
     GeometryValidationSample,
+    ValidationObservation,
     observations_for_model,
 )
 from eyetracker.camera.calibration import CameraCalibrationStore, CameraIntrinsics
@@ -2009,14 +2010,32 @@ class MainWindow(QMainWindow):
         dialog.finished.connect(self._benchmark_closed)
         dialog.start()
 
-    def _score_restored_model(
-        self,
-        restored: CalibrationModel,
+    @staticmethod
+    def _score_model_on_samples(
+        model: CalibrationModel,
         samples: list[GeometryValidationSample],
         monitor: MonitorGeometry,
+    ) -> tuple[BenchmarkMetrics, list[ValidationObservation]] | None:
+        """Re-score an arbitrary model on frames another model was measured on."""
+        try:
+            observations = observations_for_model(samples, model)
+            if len(observations) < 5:
+                return None
+            metrics = with_head_motion_metrics(
+                calculate_benchmark_metrics(observations, monitor), samples
+            )
+        except (ValueError, RuntimeError, np.linalg.LinAlgError):
+            return None
+        return metrics, observations
+
+    def _record_retained_model_score(
+        self,
+        restored: CalibrationModel,
+        monitor: MonitorGeometry,
+        scored: tuple[BenchmarkMetrics, list[ValidationObservation]],
         candidate_metrics: BenchmarkMetrics,
     ) -> str:
-        """Score the model the user keeps on the frames just captured.
+        """Report and store the model the user keeps, on the frames just captured.
 
         The shifted confirmation run exists to judge a temporary refinement,
         and when that refinement is rejected the run has measured a model
@@ -2031,13 +2050,8 @@ class MainWindow(QMainWindow):
         restored model on them costs the user nothing and produces the
         number they actually care about.
         """
+        restored_metrics, observations = scored
         try:
-            observations = observations_for_model(samples, restored)
-            if len(observations) < 5:
-                return ""
-            restored_metrics = with_head_motion_metrics(
-                calculate_benchmark_metrics(observations, monitor), samples
-            )
             self.benchmark_history.append(
                 restored_metrics,
                 monitor,
@@ -2047,8 +2061,8 @@ class MainWindow(QMainWindow):
                 model_label=_calibration_model_label(restored),
                 context=self._diagnostic_context(),
             )
-        except (ValueError, RuntimeError, OSError, np.linalg.LinAlgError):
-            return ""
+        except OSError:
+            pass
         return (
             "The model you keep, scored on these same frames: median "
             f"{restored_metrics.median_error_px:.1f} px, P95 "
@@ -2088,6 +2102,12 @@ class MainWindow(QMainWindow):
                 history_note = f"Could not save benchmark history: {exc}\n"
             if target_variant == "confirmation" and self._pending_benchmark_refinement:
                 refinement, previous_model, baseline_metrics = self._pending_benchmark_refinement
+                # The candidate and the retained model must be judged on the
+                # same frames. The standard run's own metrics were captured
+                # with the head still; this run's were not.
+                retained = self._score_model_on_samples(previous_model, samples, monitor)
+                if retained is not None:
+                    baseline_metrics = retained[0]
                 accepted, reason = should_accept_refinement_confirmation(baseline_metrics, metrics)
                 if accepted:
                     try:
@@ -2113,9 +2133,10 @@ class MainWindow(QMainWindow):
                     self._quality_model_name = _calibration_model_label(previous_model)
                     refinement_outcome = "candidate rejected; previous model restored"
                     refinement_note = f"\nTemporary dense refinement was rolled back: {reason}.\n"
-                    refinement_note += self._score_restored_model(
-                        previous_model, samples, monitor, metrics
-                    )
+                    if retained is not None:
+                        refinement_note += self._record_retained_model_score(
+                            previous_model, monitor, retained, metrics
+                        )
                 self._pending_benchmark_refinement = None
                 self._refresh_passive_availability()
             if (

@@ -38,8 +38,19 @@ def should_accept_refinement_confirmation(
     """Gate a temporary dense refinement on a fresh shifted grid.
 
     A lower median is not allowed to buy a worse tail. The small relative
-    tolerance accounts for finite-sample variation between the standard and
-    shifted grids; the combined score must still improve materially.
+    tolerance accounts for finite-sample variation between the two grids;
+    the combined score must still improve materially.
+
+    `baseline` must be the retained model scored on **the same frames** as
+    `confirmation`. Passing the standard run's own metrics instead compares
+    two different measurement conditions: across the recorded pairs the
+    standard grid holds the head under 1 degree of yaw while the shifted
+    confirmation covers 12-27 degrees, which alone lifts P95 from 70-133 px
+    to 140-378 px (docs/RESEARCH_LOG.md). Under that comparison the P95
+    clause fires on the head moving rather than on the candidate, and it
+    rejected four of nine recorded candidates that a same-frames baseline
+    accepts -- including one scoring 54/143 px against the retained model's
+    83/170 px on those very frames.
     """
     baseline_score = baseline.median_error_px + 0.35 * baseline.p95_error_px
     confirmation_score = confirmation.median_error_px + 0.35 * confirmation.p95_error_px
