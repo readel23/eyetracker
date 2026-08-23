@@ -4611,9 +4611,15 @@ bounds the median per-target cost at 20% or 8 px, outside the measured
 noise band and still refusing by a wide margin the regressions actually
 observed (a recorded 28 -> 48 px case).
 
-The same 5% P95 clause exists in `should_accept_pose_refinement` and is
-presumably misfiring the same way. Not changed here -- it wants its own
-measurement of what it costs.
+The same 5% P95 clause exists in `should_accept_pose_refinement`, so the
+obvious follow-up was to convert it too. **Tested and rejected**
+(`check_head_following_benchmark.py --paired-pose-gate`): there the paired
+form makes the gate *stricter*, not looser, because it detects small real
+static costs the noisy unpaired test let through -- and those corrections
+were net-good for head motion. Head-following goes 67 -> 79 px to buy
+45 -> 42 px of static. The two gates guard different trades and the same
+change is right in one and wrong in the other; the pose gate keeps its
+unpaired form.
 
 ### Finding 14 — the correction had run out of evidence, not out of model
 
@@ -4690,10 +4696,7 @@ recorded data to validate against; everything else is replay.
 1. A calibration on this build measures roll for the first time. The
    `pose_tilt_*_error_px` pair and the per-axis audit will say whether
    Finding 11's small median or its wide scatter was the truth.
-2. `should_accept_pose_refinement` still carries the 5% unpaired P95 clause
-   that Finding 13 showed is noise-dominated at this holdout size. Worth
-   converting to the paired form and measuring what it changes.
-3. `translation_right_error_px` went 64 -> 212 on the new session while the
+2. `translation_right_error_px` went 64 -> 212 on the new session while the
    rotation legs improved. The per-axis audit shows lateral translation is
    the worst held-out axis (92 px against 54-69 for the rest), and it is
    also the axis most confounded with yaw inside the manoeuvre. Worth its

@@ -57,7 +57,8 @@ from eyetracker.screen.ray_intersection import intersect_gaze_ray_with_monitor
 
 RUNS = Path.home() / "AppData" / "Local" / "OpenGaze" / "calibration_runs"
 BENCH = Path.home() / "AppData" / "Local" / "OpenGaze" / "benchmarks" / "runs"
-FAMILY = sys.argv[1] if len(sys.argv) > 1 else "ray-appearance-20"
+_ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
+FAMILY = _ARGS[0] if _ARGS else "ray-appearance-20"
 HEAD_YAW = FEATURE_NAMES.index("head_yaw")
 RAW_X = FEATURE_NAMES.index("raw_screen_x_normalized")
 RAW_Y = FEATURE_NAMES.index("raw_screen_y_normalized")
@@ -67,6 +68,7 @@ POSE_GAINS = (1.0, 0.75, 0.50, 0.375, 0.25, 0.125)
 MIN_LEAK_MM = 35.0
 RAY_GAINS = (1.0, 0.75, 0.50, 0.25)
 RELATIVE_CEILINGS = "--absolute-ceilings" not in sys.argv
+PAIRED_POSE_GATE = "--paired-pose-gate" in sys.argv
 
 
 def stamp(name, prefix):
@@ -181,6 +183,53 @@ def gated_ray_corrector(train, hold, monitor):
     )
 
 
+def pose_refinement_is_safe(
+    base_metrics,
+    candidate_metrics,
+    baseline_errors,
+    baseline_drifts,
+    candidate_errors,
+    candidate_drifts,
+    paired_changes,
+):
+    """`should_accept_pose_refinement` with an optional paired spatial clause."""
+    if not PAIRED_POSE_GATE:
+        return should_accept_pose_refinement(
+            base_metrics,
+            candidate_metrics,
+            baseline_errors,
+            baseline_drifts,
+            candidate_errors,
+            candidate_drifts,
+        )
+    if not all(
+        len(values) >= minimum
+        for values, minimum in (
+            (baseline_errors, 5),
+            (candidate_errors, 5),
+            (baseline_drifts, 4),
+            (candidate_drifts, 4),
+        )
+    ):
+        return False
+    if paired_changes.size < 5:
+        return False
+    cost = float(np.median(paired_changes))
+    if not math.isfinite(cost) or cost > max(base_metrics.median_error_px * 0.20, 8.0):
+        return False
+    baseline_max_error = max(baseline_errors.values())
+    candidate_max_error = max(candidate_errors.values())
+    baseline_max_drift = max(baseline_drifts.values())
+    candidate_max_drift = max(candidate_drifts.values())
+    if candidate_max_error > baseline_max_error * 1.05:
+        return False
+    if candidate_max_drift > baseline_max_drift * 1.05:
+        return False
+    return (candidate_max_error + candidate_max_drift) <= (
+        baseline_max_error + baseline_max_drift
+    ) * 0.90
+
+
 def gated_pose_model(base, train_frames, hold_frames, target, holdout, monitor):
     """Reproduce `_decide_pose_refinement`'s accept/shrink decision."""
 
@@ -221,10 +270,29 @@ def gated_pose_model(base, train_frames, hold_frames, target, holdout, monitor):
         forward_spatial, reverse_spatial = spatial(candidate_forward), spatial(candidate_reverse)
         if forward_spatial is None or reverse_spatial is None:
             continue
-        if should_accept_pose_refinement(
-            base_metrics, forward_spatial, hold_error, hold_drift, forward_error, forward_drift
-        ) and should_accept_pose_refinement(
-            base_metrics, reverse_spatial, train_error, train_drift, reverse_error, reverse_drift
+        base_observations = observations_for_model(holdout, base)
+        forward_changes = paired_holdout_error_changes(
+            base_observations, observations_for_model(holdout, candidate_forward)
+        )
+        reverse_changes = paired_holdout_error_changes(
+            base_observations, observations_for_model(holdout, candidate_reverse)
+        )
+        if pose_refinement_is_safe(
+            base_metrics,
+            forward_spatial,
+            hold_error,
+            hold_drift,
+            forward_error,
+            forward_drift,
+            forward_changes,
+        ) and pose_refinement_is_safe(
+            base_metrics,
+            reverse_spatial,
+            train_error,
+            train_drift,
+            reverse_error,
+            reverse_drift,
+            reverse_changes,
         ):
             cross_error = max(max(forward_error.values()), max(reverse_error.values()))
             cross_drift = max(max(forward_drift.values()), max(reverse_drift.values()))
