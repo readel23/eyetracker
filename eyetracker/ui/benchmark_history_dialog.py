@@ -102,4 +102,6 @@ class BenchmarkHistoryDialog(QDialog):
             return "measurement (standard grid)"
         if variant == "confirmation":
             return "candidate check (shifted grid)"
+        if variant == "confirmation-restored":
+            return "kept model, same frames"
         return variant

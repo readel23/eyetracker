@@ -29,7 +29,12 @@ from PySide6.QtWidgets import (
 )
 
 from eyetracker.calibration.auto_geometry import AutoGeometryEvaluation
-from eyetracker.calibration.benchmark import BenchmarkMetrics, benchmark_targets
+from eyetracker.calibration.benchmark import (
+    BenchmarkMetrics,
+    benchmark_targets,
+    calculate_benchmark_metrics,
+    with_head_motion_metrics,
+)
 from eyetracker.calibration.benchmark_refinement import (
     BenchmarkRefinement,
     refine_from_benchmark,
@@ -44,6 +49,10 @@ from eyetracker.calibration.profile import (
     calibration_context_fingerprint,
 )
 from eyetracker.calibration.run_store import CalibrationRunStore
+from eyetracker.calibration.validation import (
+    GeometryValidationSample,
+    observations_for_model,
+)
 from eyetracker.camera.calibration import CameraCalibrationStore, CameraIntrinsics
 from eyetracker.camera.camera_manager import CameraManager
 from eyetracker.config import AppConfig
@@ -2000,6 +2009,54 @@ class MainWindow(QMainWindow):
         dialog.finished.connect(self._benchmark_closed)
         dialog.start()
 
+    def _score_restored_model(
+        self,
+        restored: CalibrationModel,
+        samples: list[GeometryValidationSample],
+        monitor: MonitorGeometry,
+        candidate_metrics: BenchmarkMetrics,
+    ) -> str:
+        """Score the model the user keeps on the frames just captured.
+
+        The shifted confirmation run exists to judge a temporary refinement,
+        and when that refinement is rejected the run has measured a model
+        nobody keeps. That would be a footnote except this is also the only
+        run where the head moves: measured across the recorded pairs, the
+        standard run holds the head to under 1 degree of yaw while the
+        confirmation run covers 12-27 degrees (docs/RESEARCH_LOG.md). So
+        rejecting the candidate was leaving the shipped model with no
+        head-motion measurement at all.
+
+        The frames are already captured and stored, so re-scoring the
+        restored model on them costs the user nothing and produces the
+        number they actually care about.
+        """
+        try:
+            observations = observations_for_model(samples, restored)
+            if len(observations) < 5:
+                return ""
+            restored_metrics = with_head_motion_metrics(
+                calculate_benchmark_metrics(observations, monitor), samples
+            )
+            self.benchmark_history.append(
+                restored_metrics,
+                monitor,
+                restored,
+                observations=observations,
+                target_variant="confirmation-restored",
+                model_label=_calibration_model_label(restored),
+                context=self._diagnostic_context(),
+            )
+        except (ValueError, RuntimeError, OSError, np.linalg.LinAlgError):
+            return ""
+        return (
+            "The model you keep, scored on these same frames: median "
+            f"{restored_metrics.median_error_px:.1f} px, P95 "
+            f"{restored_metrics.p95_error_px:.1f} px "
+            f"(the candidate scored {candidate_metrics.median_error_px:.1f} / "
+            f"{candidate_metrics.p95_error_px:.1f} px).\n"
+        )
+
     def _benchmark_completed(self, result: BenchmarkRunResult) -> None:
         metrics = result.metrics
         history_note = ""
@@ -2056,6 +2113,9 @@ class MainWindow(QMainWindow):
                     self._quality_model_name = _calibration_model_label(previous_model)
                     refinement_outcome = "candidate rejected; previous model restored"
                     refinement_note = f"\nTemporary dense refinement was rolled back: {reason}.\n"
+                    refinement_note += self._score_restored_model(
+                        previous_model, samples, monitor, metrics
+                    )
                 self._pending_benchmark_refinement = None
                 self._refresh_passive_availability()
             if (

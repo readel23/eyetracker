@@ -40,7 +40,7 @@ STATE_NAMES = (
     "head_z",
 )
 STATE_INDICES = [FEATURE_NAMES.index(name) for name in STATE_NAMES]
-ROTATION_LEGS = ("left", "right", "up", "down")
+ROTATION_LEGS = ("left", "right", "up", "down", "tilt-left", "tilt-right")
 LEGS = [key for key in POSE_DIRECTION_KEYS if key != "center"]
 FAMILY = "ray-appearance-20"
 
@@ -109,8 +109,10 @@ for path in sorted(RUNS.glob("calibration-*.npz")):
     modelled = ["head_yaw", "head_pitch"]
     if corrected.neutral_pose.size >= 4:
         modelled += ["face_center_x_normalized", "face_center_y_normalized"]
-    if corrected.neutral_pose.size == 5:
+    if corrected.neutral_pose.size >= 5:
         modelled += ["head_z"]
+    if corrected.neutral_pose.size >= 6:
+        modelled += ["head_roll"]
     missing = [name for name in STATE_NAMES if name not in modelled]
 
     before, _ = pose_metrics_for_model(every, base, target)

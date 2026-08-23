@@ -1,21 +1,86 @@
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("OPENGAZE_LANGUAGE", "en")
 
 import numpy as np
+import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QScrollArea
 
+from eyetracker.calibration.benchmark import BenchmarkMetrics
+from eyetracker.calibration.features import FEATURE_NAMES
+from eyetracker.calibration.points import CalibrationTarget
+from eyetracker.calibration.validation import GeometryValidationSample
 from eyetracker.camera.calibration import CameraIntrinsics
 from eyetracker.camera.camera_manager import CameraManager
 from eyetracker.config import AppConfig
+from eyetracker.recording.benchmark_history import BenchmarkHistoryStore
 from eyetracker.screen.geometry import MonitorGeometry
 from eyetracker.ui.main_window import MainWindow
+
+
+class _ConstantModel:
+    """Predicts every target with the same fixed offset, so error is known."""
+
+    def __init__(self, offset: float) -> None:
+        self.offset = offset
+
+    @property
+    def is_fitted(self) -> bool:
+        return True
+
+    def predict(self, features: np.ndarray) -> np.ndarray:
+        values = np.asarray(features, dtype=np.float64)
+        single = values.ndim == 1
+        if single:
+            values = values[None, :]
+        points = values[:, [0, 1]] + np.asarray([self.offset, 0.0])
+        return points[0] if single else points
+
+    def to_dict(self) -> dict[str, object]:
+        return {"type": "constant-test-model"}
+
+
+def _benchmark_samples(monitor: MonitorGeometry) -> list[GeometryValidationSample]:
+    samples = []
+    for index, (x, y) in enumerate(
+        (float(x), float(y)) for y in (200.0, 720.0, 1240.0) for x in (300.0, 1280.0, 2260.0)
+    ):
+        for _ in range(4):
+            features = np.zeros(len(FEATURE_NAMES), dtype=np.float64)
+            features[0], features[1] = x, y
+            features[FEATURE_NAMES.index("head_yaw")] = (index % 5 - 2) * 4.0
+            features[FEATURE_NAMES.index("head_pitch")] = (index % 3 - 1) * 2.0
+            samples.append(
+                GeometryValidationSample(
+                    CalibrationTarget(x, y, f"benchmark-confirmation-{index}"),
+                    features,
+                    np.zeros(3, dtype=np.float64),
+                    np.asarray([0.0, 0.0, -1.0]),
+                    1.0,
+                    700.0,
+                )
+            )
+    return samples
+
+
+def _benchmark_metrics(median: float) -> BenchmarkMetrics:
+    return BenchmarkMetrics(
+        mean_error_px=median,
+        median_error_px=median,
+        p90_error_px=median,
+        p95_error_px=median,
+        mean_error_mm=0.0,
+        mean_angular_error_deg=0.0,
+        point_count=9,
+    )
 
 
 def test_diagnostics_remain_scrollable_at_minimum_window_size() -> None:
@@ -284,5 +349,35 @@ def test_3d_geometry_scene_opens_without_camera(monkeypatch) -> None:
     assert window._geometry_scene_dialog.isVisible()
     assert "Monitor size" in window._geometry_scene_dialog.info.text()
     window._geometry_scene_dialog.close()
+    window.close()
+    app.processEvents()
+
+
+def test_rejected_candidate_leaves_the_kept_model_scored_on_the_same_frames(
+    tmp_path: Path,
+) -> None:
+    """The shifted run is the only one where the head moves.
+
+    Measured across the recorded pairs, the standard run holds the head
+    under 1 degree of yaw while the shifted confirmation covers 12-27
+    (docs/RESEARCH_LOG.md). When the temporary refinement it exists to judge
+    is rejected, that run has measured a model nobody keeps -- and the
+    shipped model is left with no head-motion number at all. The frames are
+    already captured, so re-scoring costs nothing.
+    """
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    window.benchmark_history = BenchmarkHistoryStore(tmp_path / "history.jsonl")
+    monitor = MonitorGeometry(2560, 1440, 598.0, 336.0, np.asarray([0.0, 168.0, 12.5]))
+    restored = _ConstantModel(offset=12.0)
+    samples = _benchmark_samples(monitor)
+
+    note = window._score_restored_model(restored, samples, monitor, _benchmark_metrics(90.0))
+
+    assert "The model you keep" in note
+    assert "the candidate scored 90.0" in note
+    records = [json.loads(line) for line in (tmp_path / "history.jsonl").read_text().splitlines()]
+    assert [record["target_variant"] for record in records] == ["confirmation-restored"]
+    assert records[0]["metrics"]["median_error_px"] == pytest.approx(12.0, abs=0.5)
     window.close()
     app.processEvents()
