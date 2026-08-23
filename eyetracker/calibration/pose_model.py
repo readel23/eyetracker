@@ -292,6 +292,10 @@ class HeadPoseCompensatedCalibrationModel(CalibrationModel):
         )
         regularization = np.eye(pose_basis.shape[1], dtype=np.float64) * regularization_strength
         weights = np.asarray(stage_weights, dtype=np.float64)
+        # Leaning this toward the small-angle band, where ordinary use sits,
+        # was measured and rejected: it leaves the benchmark unchanged and
+        # wrecks the held-out worst leg (114 -> 250 px at the strongest
+        # setting). See scripts/check_pose_weighting.py.
         weights *= len(weights) / np.sum(weights)
         slopes = np.zeros((pose_basis.shape[1], 2), dtype=np.float64)
         for _ in range(8):
