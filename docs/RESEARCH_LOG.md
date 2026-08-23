@@ -4850,3 +4850,78 @@ smoke-tested offscreen.
    collected -- which is the only route to questions the numeric runs
    cannot answer, such as whether the even pitch defect of Finding 3 is
    gaze-dependent.
+
+## 2026-08-23 (continued 2) — the focal length was being re-measured, not measured
+
+### Finding 20 — a fixed lens returned a 26% spread of focal lengths
+
+The automatic face-pinhole solver runs fresh every calibration. Across 24
+recorded sessions of one camera that never moved it returned focal lengths
+spanning 1375-1790 px, and the reported eye distance tracked that almost
+exactly -- 639, 732 and 837 mm on three sessions two days apart, which read
+as the user shuffling their chair by 200 mm and was nothing of the kind.
+Focal length scales the solvePnP translation, the 3D ray origin and the
+ETH-XGaze normalization warp together, so this is not a cosmetic number.
+
+Either the estimate is noisy, or something real varies. The test that
+separates them: refit each session's own observations, then reproject those
+same observations with the median focal length from the *other* sessions.
+
+```
+held-out pose reprojection, median over 24 sessions
+  session's own fit    2.73 px
+  pooled from others   2.80 px   (+2.1%)
+```
+
+A value fitted from data a session never saw explains that session's data
+essentially as well as its own bespoke fit. The 26% spread is estimation
+noise, and pooling removes it for free.
+(`scripts/check_focal_stability.py`.)
+
+`CameraCalibrationStore` now keeps the last nine accepted estimates per
+camera and resolution and returns their median. Nine and not more: a
+genuinely changed lens has to be able to migrate the median within a few
+calibrations rather than being outvoted forever, which a test pins by
+feeding nine estimates at one focal length and five at another. Pooling
+waits for three estimates so a first-time user is unaffected, and only the
+overall scale is pooled -- the fx/fy ratio is stable at 1.038-1.062 across
+sessions (Finding 10) and carries a per-user face-shape effect that belongs
+to the sitting.
+
+`scripts/seed_focal_history.py` fills the history from runs already on
+disk, so the benefit does not wait three calibrations. On the reference
+machine that is 30 past estimates and a nine-entry tail with a 1613 px
+median, against the last three sittings' 1568, 1375 and 1783 px.
+
+### Where this leaves the head-motion work
+
+Every lever found for head motion is now either landed or measured and
+rejected. The remaining ratio on the latest session is 1.22x with the
+confirmation-gate fix applied (1.88x as shipped that day), and the
+still-head number it is a ratio *of* -- 44 px, 0.82 deg -- is now the
+larger problem: it is more than twice the project's 20 px bar, and the
+moving-head number is only 1.2-1.3x of it.
+
+So the next round is about static accuracy, not robustness. The error grows
+with screen eccentricity (44 px centre, 53 px middle, 69 px outer, pooled
+over recorded benchmarks), which points at the geometric chain rather than
+at the personal mapper -- and the focal-length fix above is the first change
+to that chain in this whole investigation.
+
+### Verification
+
+398 tests pass (3 new for pooling: the median, the three-estimate floor and
+per-camera separation, and the short-history migration). `ruff
+check`/`format` clean; UI smoke-tested offscreen.
+
+### Next
+
+1. Live verification of the whole day's work in one calibration. The
+   report should now show pooled focal length, roll error entries, and --
+   if the dense refinement is accepted where it previously was not -- a
+   "kept model, same frames" row that finally makes the still-versus-moving
+   ratio a number the user can read directly.
+2. Static accuracy, with the eccentricity pattern as the starting thread.
+3. The dataset capture works again (Finding 15), so image-level questions
+   are reachable for the first time -- including whether the even pitch
+   defect of Finding 3 is gaze-dependent, which no numeric run can answer.
