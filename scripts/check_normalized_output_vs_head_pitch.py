@@ -19,6 +19,7 @@ Two questions are asked at once:
 
 import json
 import sys
+from itertools import pairwise
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -75,7 +76,7 @@ def binned(angle, value):
         float(np.median(value[(angle >= low) & (angle < high)]))
         if ((angle >= low) & (angle < high)).sum() >= 3
         else np.nan
-        for low, high in zip(BIN_EDGES[:-1], BIN_EDGES[1:], strict=True)
+        for low, high in pairwise(BIN_EDGES)
     ]
 
 
@@ -132,7 +133,7 @@ for path in sorted(RUNS.glob("calibration-*.npz")):
         if mask.sum() >= 3:
             leg_errors[leg].append(np.median(error[mask], axis=0))
 
-labels = [f"[{low:+.0f},{high:+.0f})" for low, high in zip(BIN_EDGES[:-1], BIN_EDGES[1:], strict=True)]
+labels = [f"[{low:+.0f},{high:+.0f})" for low, high in pairwise(BIN_EDGES)]
 print("network normalized-frame error vs head angle (deg, relative to neutral)")
 print("  bin                 " + " ".join(f"{label:>7s}" for label in labels))
 for name, rows in (("pitch err vs head pitch", pitch_bins), ("yaw err vs head yaw", yaw_bins)):

@@ -17,6 +17,7 @@ even one does not.
 
 import json
 import sys
+from itertools import pairwise
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -51,7 +52,7 @@ def monitor_from(meta):
 
 def binned(angle, value):
     out = []
-    for low, high in zip(BIN_EDGES[:-1], BIN_EDGES[1:], strict=True):
+    for low, high in pairwise(BIN_EDGES):
         mask = (angle >= low) & (angle < high)
         out.append(float(np.median(value[mask])) if mask.sum() >= 3 else np.nan)
     return out
@@ -71,13 +72,12 @@ for path in sorted(RUNS.glob("calibration-*.npz")):
         directions = np.asarray(a["pose_raw_gaze_directions"], np.float64)
 
     monitor = monitor_from(meta)
+    hits = [
+        intersect_gaze_ray_with_monitor(GazeRay(origin=o, direction=d), monitor)
+        for o, d in zip(origins, directions, strict=True)
+    ]
     points = np.asarray(
-        [
-            (lambda p: (p.raw_x, p.raw_y) if np.isfinite(p.raw_x) else (np.nan, np.nan))(
-                intersect_gaze_ray_with_monitor(GazeRay(origin=o, direction=d), monitor)
-            )
-            for o, d in zip(origins, directions, strict=True)
-        ],
+        [(hit.raw_x, hit.raw_y) if np.isfinite(hit.raw_x) else (np.nan, np.nan) for hit in hits],
         dtype=np.float64,
     )
     centre = (steps == "center") & np.all(np.isfinite(points), axis=1)
@@ -99,7 +99,7 @@ for path in sorted(RUNS.glob("calibration-*.npz")):
     print("  pitch bin  " + " ".join(f"{v:+7.0f}" if np.isfinite(v) else "      ." for v in pitch_rows[-1]))
     print("  yaw   bin  " + " ".join(f"{v:+7.0f}" if np.isfinite(v) else "      ." for v in yaw_rows[-1]))
 
-labels = [f"[{low:+.0f},{high:+.0f})" for low, high in zip(BIN_EDGES[:-1], BIN_EDGES[1:], strict=True)]
+labels = [f"[{low:+.0f},{high:+.0f})" for low, high in pairwise(BIN_EDGES)]
 print("\nbin                " + " ".join(f"{label:>9s}" for label in labels))
 for name, rows in (("pitch -> dy px", pitch_rows), ("yaw   -> dx px", yaw_rows)):
     medians = np.nanmedian(np.asarray(rows, dtype=np.float64), axis=0)

@@ -59,11 +59,8 @@ def clause_failures(baseline, candidate):
     for index, name in ((0, "median"), (1, "p95"), (2, "stage")):
         if candidate[index] > baseline[index] * (1.0 + REGRESSION_TOLERANCE) + 2.0:
             failures.append(f"{name} {baseline[index]:.0f}->{candidate[index]:.0f}")
-    p95_cap = POSE_P95_LIMIT_PX if RELATIVE_CAPS else POSE_P95_LIMIT_PX
-    stage_cap = POSE_STAGE_LIMIT_PX
-    if RELATIVE_CAPS:
-        p95_cap = max(p95_cap, baseline[1])
-        stage_cap = max(stage_cap, baseline[2])
+    p95_cap = max(POSE_P95_LIMIT_PX, baseline[1]) if RELATIVE_CAPS else POSE_P95_LIMIT_PX
+    stage_cap = max(POSE_STAGE_LIMIT_PX, baseline[2]) if RELATIVE_CAPS else POSE_STAGE_LIMIT_PX
     if candidate[1] > p95_cap:
         failures.append(f"p95cap {candidate[1]:.0f}>{p95_cap:.0f}")
     if candidate[2] > stage_cap:

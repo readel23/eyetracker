@@ -99,9 +99,9 @@ for _, base, train, hold, target in sessions:
         pose_metrics_for_model(train, base, target)[0],
         pose_metrics_for_model(hold, base, target)[0],
     )
-    for leg in baseline:
+    for leg, values in baseline.items():
         if leg in errors:
-            baseline[leg].append(errors[leg])
+            values.append(errors[leg])
 
 rows = {"uncorrected": {leg: float(np.median(v)) for leg, v in baseline.items() if v}}
 for alpha in ALPHAS:
@@ -124,9 +124,9 @@ for alpha in ALPHAS:
                 pose_metrics_for_model(hold, forward, target)[0],
                 pose_metrics_for_model(train, reverse, target)[0],
             )
-            for leg in per_leg:
+            for leg, values in per_leg.items():
                 if leg in errors:
-                    per_leg[leg].append(errors[leg])
+                    values.append(errors[leg])
     finally:
         pose_model._REGULARIZATION_STRENGTH_ORDER_1 = original
     rows[f"alpha {alpha:g}"] = {leg: float(np.median(v)) for leg, v in per_leg.items() if v}

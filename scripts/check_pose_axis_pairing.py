@@ -104,7 +104,7 @@ def _observations(fitted, frames, target):
         )
     centre = np.median([residual for _, residual in grouped.get("center", [])], axis=0)
     states, residuals, weights = [], [], []
-    for key, items in grouped.items():
+    for items in grouped.values():
         for state, residual in items:
             states.append((state - fitted.neutral_pose) / fitted.pose_scale)
             residuals.append(residual - centre)
