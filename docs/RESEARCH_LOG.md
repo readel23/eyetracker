@@ -5889,3 +5889,103 @@ The crop-sensitivity number is worth keeping anyway. It says any future
 change that shifts the normalization crop by even a pixel -- a different
 face model, different anchors, a changed face-centre definition -- pays half
 a degree for it, which is a useful constraint on the whole design space.
+
+## 2026-08-24 (continued) — where the wander is born, decomposed
+
+### Finding 40 — 95% of it comes from the image, and it starts in the encoder
+
+Rather than excluding causes one at a time, hold one input fixed and vary
+the other. All four cases run the shipped warp and the shipped network and
+are measured in the *normalized* frame, so changing the pose does not also
+move the measurement through de-normalization
+(`scripts/check_noise_sources.py`):
+
+```
+case  image     pose      wander deg    px    embedding
+A     frozen    frozen         0.000   0.0       0.0000
+C     frozen    real           0.113   5.9       0.0015
+D     real      frozen         0.608  31.6       0.0083
+F     real      real           0.643  33.4       0.0082
+```
+
+Inference is exactly deterministic, so the measurement itself is sound. The
+geometric pipeline contributes 0.113 deg. The image contributes 0.608. And
+hypot(0.113, 0.608) = 0.618 against a measured 0.643, so the decomposition
+is essentially complete.
+
+The backbone embedding wanders in the same proportion as the gaze -- 0.0083
+in case D against 0.0015 in case C. The instability is born in the visual
+encoder, not in the regression head, which rules out the cheapest possible
+fix and points any future work at the features rather than the last layer.
+
+### Finding 41 — part of the wander is the eye, and part is not
+
+Two things change in that image: sensor texture and the eye.
+
+Sensor texture is not it. Filtering the crop before inference, frozen pose
+(`check_image_noise_filters.py`), a non-local-means denoiser looked
+promising at -35% on six targets, but over fourteen it is -15%, and it
+shifts the estimate by 0.415 deg of constant bias -- which calibration would
+absorb -- *plus* 0.408 deg that varies target to target, which it would not.
+It adds more error than it removes, and costs 138 ms per frame against a 33
+ms budget. Gaussian blur at sigma 0.3 does nothing; at 1.0 it gains 14% and
+shifts by 0.99 deg.
+
+The eye is partly it. Measuring each iris against its own eye corners, so
+scale and head motion drop out (`check_eye_motion_vs_gaze.py`):
+
+```
+left iris vs right iris, horizontal   r = +0.93
+left iris vs network yaw              r = -0.37
+right iris vs network yaw             r = -0.37
+
+implied eye travel from landmarks     0.19 deg
+network yaw travel                    0.35 deg
+```
+
+The two irises move together at 0.93. Landmark noise is independent per eye
+and cannot fake that, so the eye genuinely moves -- about 0.19 deg, which is
+ordinary fixational drift. But the network reports 0.35 deg and agrees with
+the irises at only 0.37. So roughly a third of the wander is real gaze the
+tracker is right to see, and the rest the network adds.
+
+### Finding 42 — the alignment response is a slope, not rough ground, so TTA cannot help
+
+The 0.545 deg per pixel from Finding 39 is steep, but steep and rough demand
+opposite responses: a smooth slope is a bias that calibration absorbs and
+that symmetric averaging returns to its centre, while roughness is
+instability that averaging genuinely removes. Sampling a fine grid and
+splitting the response into a fitted plane and its residual
+(`check_alignment_sensitivity_map.py`):
+
+```
+axis                    slope   roughness
+translation, per px     0.468       0.184
+scale, per 0.5%         0.155       0.064
+rotation, per 0.5 deg   0.283       0.113
+```
+
+It is mostly slope. Removing the 0.184 deg of roughness entirely would take
+the wander from 0.63 to hypot(0.63, -0.184) = 0.60 deg, about 5% -- which is
+exactly the 6% that a five-crop jitter ensemble measured. Test-time
+augmentation over crop alignment is closed, with the arithmetic to say why
+rather than just a disappointing number.
+
+### Where the 0.63 deg actually sits
+
+```
+geometry, pose and warp        0.113 deg   measured, small
+real fixational eye motion    ~0.19  deg   conjugate at r = 0.93
+alignment roughness            0.184 deg   averageable, but tiny
+sensor texture                 small        denoising gains 15% and biases
+remainder                     ~0.3   deg   the encoder's response to
+                                            genuine small image changes
+```
+
+The remainder is the only large, addressable piece left, and nothing
+applied *after* the network reaches it -- not filtering, not averaging, not
+alignment. What targets it directly is a consistency objective during
+fine-tuning: penalise the network for changing its answer when the input
+changes in ways gaze does not depend on. That is a change to the model
+rather than to the pipeline, and it is now the only lead with a measured
+mechanism behind it.
