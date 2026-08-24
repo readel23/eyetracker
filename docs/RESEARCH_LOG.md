@@ -5997,3 +5997,69 @@ directly is a consistency objective during fine-tuning -- penalise the
 network for changing its answer when the input changes in ways gaze does not
 depend on. That is a change to the model rather than to the pipeline, and it
 is the only remaining lead with a measured mechanism and a quantified prize.
+
+## 2026-08-24 (continued) — fine-tuning, set up before it is run
+
+### The gates, fixed in advance
+
+A consistency objective can always buy steadiness by sacrificing accuracy, so
+the scoring table exists before any training does
+(`scripts/evaluate_gaze_model.py`). A candidate is rejected unless it clears
+all four:
+
+* jitter improves by at least 15%
+* still-head accuracy worsens by no more than 5%
+* the moving pass worsens by no more than 5%
+* no new systematic bias appears
+
+Baseline, stock model, on `session_20260824_165825`:
+
+```
+jitter F        0.607 deg
+jitter D        0.618 deg
+sensitivity     0.364 deg/px
+train          13.6 px
+still          34.1 px
+motion        265.5 px
+bias           17.1 px
+```
+
+Two honest notes about the harness. Only the network-dependent slots of each
+feature vector are recomputed -- gaze angles, gaze vector, screen point and
+appearance embedding -- while the geometric features come from what the live
+pipeline stored, which isolates the model's contribution. And the angles are
+derived from the *corrected* gaze vector, because the stored features came
+from the live pipeline after its personal ray corrector, a 5.4 deg rotation
+on this user; copying raw network angles left the rebuild disagreeing with
+everything the screen model was fitted on.
+
+The `motion` figure is inflated against the replay's 83 px because the
+stand-in personal corrector here is a single fixed rotation while production's
+is pose-dependent, and that difference only bites when the head turns. It is
+kept as a *relative* guard rail -- candidate against baseline, computed
+identically -- not as an absolute number.
+
+Splits are by phase, never at random: `calibration` trains, `still` selects,
+`motion` is never fitted on. Neighbouring frames of one fixation are far too
+correlated for a random split to measure anything.
+
+### The objective
+
+Three terms (`scripts/finetune_consistency.py`). Consistency in two forms --
+`cons` compares a shifted crop against the unshifted one, `jac` compares
+symmetric shifts and divides by the step so the term *is* the derivative.
+Anchor holds the new model to the stock model's answers, without which the
+cheapest way to be consistent is to ignore the input entirely. Supervised is
+implemented but off: the only ground truth available is the screen target,
+and converting it to a gaze angle folds in the 5.4 deg optical-to-visual
+offset that the downstream personal calibration already owns.
+
+Only translation is perturbed, because translation is the axis whose cost was
+measured. Scale and rotation come later and separately, so that whatever
+improves can be attributed to something.
+
+The first probe run made the balance concrete: at equal weights the model
+drifted about 0.9 deg from stock in a single epoch, which is larger than the
+entire error being fixed. The loss is now reported in degrees -- sensitivity
+in deg/px, drift in deg -- because weighing a sensitivity against a drift is
+unreadable in squared radians, and the anchor weight starts at 20.
