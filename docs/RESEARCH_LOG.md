@@ -6198,3 +6198,25 @@ network trades well on this data -- a five-frame window cuts jitter 38.2 ->
 three. Production already runs a temporal filter, so this is not free money,
 but it does say the wander is not immune to averaging the way Finding 9's
 12.5% ceiling suggested; that ceiling was measured on a different statistic.
+
+### The jitter the user actually sees
+
+Worth checking before spending more on the objective: production already runs
+a temporal filter over the screen point, so the raw within-fixation spread
+this work has been minimising is not what reaches the cursor. Comparing the
+stored `temporal_unfiltered_points` against `temporal_displayed_points` on
+four recent live runs:
+
+```
+run                        unfiltered   displayed   ratio
+2026-08-23 16:02                 64.0        44.8    0.70
+2026-08-23 16:03                 83.7        73.5    0.88
+2026-08-24 16:55                 49.7        29.7    0.60
+2026-08-24 16:56                 77.1        63.8    0.83
+```
+
+The filter takes between 12% and 40% off, and 30 to 74 px still reach the
+screen. So the target is real -- the user is watching a point move by that
+much -- and the fine-tuning work is not chasing something a filter has
+already handled. It also sets the scale of what is worth winning: cutting the
+raw wander in half would leave roughly 15-37 px displayed.
