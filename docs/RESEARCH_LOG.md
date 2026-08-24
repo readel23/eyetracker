@@ -5675,3 +5675,50 @@ only judge that has ever been right, it costs the user several minutes, and
 Finding 23 put a +-40% repeat-run band on it. Any further work has to start
 by making a trustworthy comparison cheap -- an A/B within one session,
 against one calibration, rather than one setting per sitting.
+
+## 2026-08-24 — a replay that reproduces the live session
+
+### Finding 35 — the phased dataset closes the measurement problem
+
+Finding 34 ended with the whole investigation blocked on measurement: the
+only judge that had ever been right was a live calibration, at several
+minutes and a +-40% repeat-run band, and the cheap offline proxy had
+endorsed two changes that live sessions then contradicted.
+
+The rebuilt capture writes three labelled passes -- `calibration` to fit on,
+`still` and `motion` on a different, shifted grid to score on. The first
+recording came back clean: 2054 samples, zero dropped, 691/677/686 across
+the passes, 27 frames per target with a min of 24 and a max of 34, and 280
+MB. Head-pose spread confirms the passes did what they asked for: 0.9 and
+0.8 degrees of yaw on the two still passes against 27.2 on the moving one.
+Median confidence was 0.15 -- below the old 0.2 recording gate, which is
+direct confirmation that the gate had been discarding most of every capture.
+
+Replayed offline against the live session that followed it
+(`scripts/replay_dataset.py`):
+
+```
+pass           frames    yaw     bare    +pose     live
+calibration       691    0.9     15.0        -        -
+still             677    0.8     28.9     32.2     31.9
+motion            686   27.2    191.7     83.2     87.7
+```
+
+`bare` is the screen model alone, `+pose` adds the head-pose correction the
+live pipeline also applies. The held-out passes land within 1% and 5% of
+what the live session measured. **This is the first offline test in the
+project that reproduces live behaviour**, and every upstream hypothesis can
+now be tried against it instead of against the user's afternoon.
+
+Two details turned out to matter. The pose correction has to use
+basis_order=3, the shipped form -- with only the linear terms the replay
+gives 100 px against the live 88, and with the rotation products 83. And the
+`motion` pass has to be scored with its targets interleaved into halves,
+because the correction is fitted on this pass rather than on the dedicated
+centre-held stage the live pipeline uses.
+
+That last point is the replay's one remaining gap: it fits the pose
+correction from head-following frames rather than from a centre-held stage,
+so pose and target position are correlated there in a way they are not
+live. It lands close anyway, but a future capture should add a fourth
+centre-held pass to remove the difference entirely.
