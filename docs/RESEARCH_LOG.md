@@ -5614,3 +5614,64 @@ Findings 30 and 31 stand as measurements and fall as a fix. The 64%
 paired-frame improvement in Finding 31 was real on 143 frames of one
 recording and did not survive contact with a live session -- a useful
 calibration of how much that kind of evidence is worth.
+
+### Finding 34 — the offline re-inference proxy does not predict live behaviour
+
+Finding 33's failure suggested an obvious, much better-posed follow-up. The
+damage was a *gain* on yaw, one scalar, and the previous attempt had searched
+eleven parameters against reprojection -- the very quantity a gain error
+minimizes. So sweep the gain alone, against gaze rather than reprojection:
+scale the rotation about neutral, re-normalize, re-infer through the shipped
+estimator, score on held-out targets (`scripts/check_pose_gain.py`).
+
+```
+  gain      all   |yaw|<8   |yaw|>8   vs 1.00   helps
+  1.00    3.710     2.053     5.095     0.000      0%
+  0.85    3.938     2.335     5.387     0.154     38%
+  0.90    3.857     2.273     5.194     0.102     37%
+  0.95    3.869     2.172     5.133     0.067     35%
+  1.05    3.635     2.075     5.164    -0.007     51%
+  1.10    3.542     2.034     5.073    -0.041     59%
+```
+
+Read naively this says more gain is mildly better. But the live session had
+already run this experiment: the anchor fit applied roughly gain 1.13 --
++2.17 deg at a +13 deg right leg, -1.32 at the left, which is a gain of
+about 1.13 plus a 0.4 deg bias -- and it cost 77 -> 485 px end to end. The
+offline sweep and the live session disagree about the sign of the *same
+manipulation*.
+
+The outer band settles it as noise rather than a real optimum: |yaw|>8 goes
+5.095 -> 5.164 -> 5.073 across 1.00, 1.05, 1.10, which is not monotone. A
+genuine gain error is invisible near frontal and grows with rotation, so an
+effect that does not order itself in that band is not a gain effect.
+
+**This 143-frame dataset has now made two predictions and live testing
+contradicted both.** It said personalizing the anchors would help on 64% of
+frames; live it was six times worse. It says raising the gain helps; live
+that is what broke. The proxy is not trustworthy and no further conclusion
+should be drawn from it.
+
+The reason is structural, not statistical. Offline the only thing fitted
+downstream of the pose is a single constant rotation, so the score sits at
+3.5 deg. Live, the personal ray corrector, the screen model and the pose
+correction are all fitted *around* whatever the pose is, and the calibration
+features themselves are derived from it. A change to the pose reshapes
+everything downstream in a way a constant-rotation proxy cannot represent,
+and the proxy will happily report a small win while the real pipeline
+collapses.
+
+### Where this leaves things
+
+The honest position: there is no validated fix for the head-motion error,
+and the cheap way of looking for one is now known to be unreliable. What is
+established is a large body of negatives (Findings 23-29, 32, 33) and one
+new and genuinely useful fact -- the pipeline amplifies head-pose yaw error
+about fourfold, because the pose builds the network's input and
+de-normalizes its output.
+
+The measurement problem is now the whole problem. A live calibration is the
+only judge that has ever been right, it costs the user several minutes, and
+Finding 23 put a +-40% repeat-run band on it. Any further work has to start
+by making a trustworthy comparison cheap -- an A/B within one session,
+against one calibration, rather than one setting per sitting.
