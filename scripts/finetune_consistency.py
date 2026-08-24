@@ -117,7 +117,15 @@ def main() -> None:
     inputs = torch.from_numpy(stack)
 
     model = estimator._load_torch_model(Path(config.model_path))
-    model.train()
+    # Never put this model in train() mode. ResNet-18 is full of BatchNorm,
+    # and train() would switch it to batch statistics and start overwriting
+    # the pretrained running ones. On a first attempt that alone showed up as
+    # 0.7 deg of apparent drift from stock -- a mode difference, not a weight
+    # change -- and it would have silently corrupted the checkpoint for
+    # inference. Gradients flow through eval-mode BatchNorm perfectly well;
+    # only the statistics stay frozen, which is what fine-tuning on 691
+    # frames wants anyway.
+    model.eval()
     for parameter in model.parameters():
         parameter.requires_grad_(arguments.trainable == "all")
     if arguments.trainable != "all":
@@ -205,9 +213,7 @@ def main() -> None:
             f"{np.median(step_seconds):.2f}s per step"
         )
         arguments.output.parent.mkdir(parents=True, exist_ok=True)
-        model.eval()
         torch.save(model.state_dict(), arguments.output)
-        model.train()
         print(f"  checkpoint written to {arguments.output}")
 
 
