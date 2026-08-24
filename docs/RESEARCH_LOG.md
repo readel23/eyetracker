@@ -5805,3 +5805,87 @@ number is below the fixational stability of the measurement itself, and
 commercial trackers quote 0.5-1 deg for exactly this reason. Reducing the
 network's wander is the only thing that moves it, and that is a different
 problem from every one this log has worked on so far.
+
+### Finding 38 — correction: the appearance family does not lose across sessions
+
+Finding 37 claimed `ray-appearance-20` costs 18% under head motion and that
+production's shrinkage default is therefore wrong. **That does not
+replicate.** It was one session, and the rule this project already learned
+from Finding 33 is that one session is not enough to move a default.
+
+Re-running the same comparison over the whole run store -- every session
+fitted on its own training data and scored per target on the benchmark runs
+that followed it, split by *measured* head yaw rather than by run label
+(`sweep_families_across_sessions.py`):
+
+```
+family              still n   still   moving n   moving
+ray-affine               31    53.1         23     93.3
+ray-appearance-12        31    57.1         23    116.7
+ray-appearance-20        31    47.2         23     92.4
+ray-local                31    53.1         23     94.0
+ray-local-dense          31    55.6         23     93.6
+ray-local-flex           31    53.1         23     94.0
+```
+
+Over 25 sessions `ray-appearance-20` is the best still family by 6 px and
+ties for best moving. The shipped default is correct and nothing changes.
+The single-session table in Finding 37 stands only as a description of that
+session.
+
+Worth being precise about what went wrong, because the replay is otherwise
+trustworthy: it reproduces *that session* to within 5%, which is a different
+claim from reproducing the population. A faithful replay of one recording
+still only measures one recording.
+
+### Finding 39 — the network is violently sensitive to crop alignment, but that is not the wander
+
+Perturbing a stored normalized crop and re-inferring:
+
+```
+1 px translation    0.545 deg   (28 px on screen)
+2 px translation    1.130 deg
+1 degree rotation   0.370 deg
+2% scale            0.364 deg
+```
+
+Half a degree for one pixel. The observed wander is 0.65 deg, the head-pose
+jitter is 0.085 deg, and at the normalized focal length of 960 that jitter
+works out to about 1.4 px of crop displacement -- so the arithmetic lines up
+almost exactly, and the obvious conclusion is that pose jitter is amplified
+sevenfold into gaze error by the warp it controls.
+
+It is wrong. Smoothing the pose that builds the warp, causally, before
+re-normalizing and re-inferring (`check_pose_smoothing.py`):
+
+```
+phase    window   wander deg   vs none
+still         1        0.661         0%
+still         3        0.688         4%
+still         5        0.688         4%
+still         9        0.664         1%
+motion        1        1.051         0%
+motion        3        1.271        21%
+motion        5        1.442        37%
+motion        9        2.055        96%
+```
+
+The still case does not improve at any window, and the moving case doubles.
+So the crop is not actually moving enough for its sensitivity to matter --
+matching magnitudes were a coincidence, and a plausible mechanism with the
+right arithmetic still has to be tested before it is believed.
+
+Averaging five deliberately jittered crops of the same frame also does
+almost nothing (6%), which says the same thing from the other side: there is
+no crop-alignment noise to average away.
+
+What is left, having excluded brightness, pose jitter and crop alignment, is
+the eye itself and the sensor. Fixational drift and microsaccades are
+0.2-0.5 deg over a second, which is the right size for what remains. If that
+is what this is, it is not tracker error at all -- it is the gaze genuinely
+moving, and it is measured the same way by any tracker.
+
+The crop-sensitivity number is worth keeping anyway. It says any future
+change that shifts the normalization crop by even a pixel -- a different
+face model, different anchors, a changed face-centre definition -- pays half
+a degree for it, which is a useful constraint on the whole design space.
