@@ -12,6 +12,9 @@ from numpy.typing import NDArray
 @dataclass(frozen=True, slots=True)
 class DatasetRecord:
     sample_id: int
+    # Empty for datasets written before phases existed (version <= 3),
+    # which were a single undifferentiated pass.
+    phase: str
     timestamp: float
     target_x: float
     target_y: float
@@ -47,7 +50,7 @@ def read_dataset(session_directory: Path) -> tuple[dict[str, object], list[Datas
     metadata_path = session_directory / "metadata.json"
     samples_path = session_directory / "samples.csv"
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    if metadata.get("dataset_version") not in (1, 2, 3):
+    if metadata.get("dataset_version") not in (1, 2, 3, 4):
         raise ValueError("unsupported dataset version")
     records: list[DatasetRecord] = []
     with samples_path.open(newline="", encoding="utf-8") as source:
@@ -61,6 +64,7 @@ def read_dataset(session_directory: Path) -> tuple[dict[str, object], list[Datas
             records.append(
                 DatasetRecord(
                     sample_id=int(row["sample_id"]),
+                    phase=str(row.get("phase", "")),
                     timestamp=float(row["timestamp"]),
                     target_x=float(row["target_x"]),
                     target_y=float(row["target_y"]),

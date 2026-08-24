@@ -83,7 +83,7 @@ from eyetracker.ui.corneal_reflection_dialog import (
     CornealReflectionDialog,
     CornealReflectionResultDialog,
 )
-from eyetracker.ui.dataset_dialog import DatasetCaptureDialog
+from eyetracker.ui.dataset_dialog import DatasetCaptureDialog, DatasetPhase
 from eyetracker.ui.geometry_scene import GeometrySceneDialog
 from eyetracker.ui.i18n import tr
 from eyetracker.ui.point_geometry_experiment_dialog import (
@@ -209,6 +209,53 @@ def _calibration_model_label(model) -> str:
     if model_type == "mlp":
         return f"mlp-{int(payload.get('hidden_units', 0))}"
     return model_type
+
+
+def _dataset_phases(monitor: MonitorGeometry) -> tuple[DatasetPhase, ...]:
+    """Three passes, so an offline replay can fit on one and score on others.
+
+    The live pipeline fits a calibration and then benchmarks it on a
+    different grid, twice -- once still and once while the head follows the
+    target. A dataset with a single pass cannot reproduce that: everything it
+    can measure is in-sample. That is precisely how the earlier 143-frame
+    recording came to endorse two changes that live sessions then contradicted
+    (docs/RESEARCH_LOG.md, Findings 33 and 34).
+
+    So the passes mirror the pipeline's own structure. `calibration` is the
+    training set. `still` uses the shifted grid, so scoring it is never a
+    memorised-position test. `motion` uses the same shifted grid with the head
+    turning toward each target, which is the condition the whole head-motion
+    investigation is about and the one no recording has yet captured densely.
+    """
+    return (
+        DatasetPhase(
+            name="calibration",
+            targets=benchmark_targets(monitor, count=25, seed=20260811),
+            title="Пасс 1 — калибровка",
+            instruction=(
+                "Смотрите в центр точки. "
+                "Голову держите неподвижно и ровно, "
+                "как при обычной калибровке."
+            ),
+        ),
+        DatasetPhase(
+            name="still",
+            targets=benchmark_targets(monitor, count=25, variant="confirmation"),
+            title="Пасс 2 — проверка, голова неподвижна",
+            instruction=("Точки стоят в других местах. Снова только глазами, голова неподвижна."),
+        ),
+        DatasetPhase(
+            name="motion",
+            targets=benchmark_targets(monitor, count=25, variant="confirmation"),
+            title="Пасс 3 — поворачивайте голову",
+            instruction=(
+                "Те же точки, но поворачивайте к каждой "
+                "голову, а не только глаза. "
+                "Доведите поворот до конца и замрите, "
+                "пока точка не сменится."
+            ),
+        ),
+    )
 
 
 def _running_source_version() -> str:
@@ -2406,6 +2453,7 @@ class MainWindow(QMainWindow):
             "Dataset capture stores camera images",
             "This developer mode writes identifiable camera frames, normalized face images, "
             "eye crops and landmarks to disk. Nothing is uploaded.\n\n"
+            "Three passes of 25 targets, about four minutes and roughly 400 MB.\n\n"
             "Continue only if the person in view has consented.",
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
@@ -2420,13 +2468,23 @@ class MainWindow(QMainWindow):
         if not base:
             return
         monitor = self.tracker.pipeline.screen_projector.monitors[0]
-        targets = benchmark_targets(monitor, count=25, seed=20260811)
+        phases = _dataset_phases(monitor)
+        targets = tuple(target for phase in phases for target in phase.targets)
         try:
             session_directory = create_dataset_session(Path(base))
             recorder = DatasetRecorder(
                 session_directory,
                 monitor,
                 targets,
+                # Keep every usable frame. The previous defaults -- one sample
+                # per 80 ms and a 0.2 confidence floor -- produced 4 to 6 frames
+                # per target instead of the ~35 a 1.2 s window holds, because
+                # head motion is exactly what drives confidence toward that
+                # floor and this capture asks for head motion. A research
+                # dataset can be filtered afterwards; frames never written
+                # cannot be recovered.
+                minimum_confidence=0.05,
+                minimum_interval_seconds=0.0,
                 capture_context={
                     "calibration": self._profile_context,
                     "gaze": {
@@ -2446,7 +2504,7 @@ class MainWindow(QMainWindow):
         self.calibrate_button.setEnabled(False)
         self.benchmark_button.setEnabled(False)
         self.dataset_action.setEnabled(False)
-        dialog = DatasetCaptureDialog(self.tracker, monitor, targets, recorder, self)
+        dialog = DatasetCaptureDialog(self.tracker, monitor, phases, recorder, self)
         self._dataset_dialog = dialog
         dialog.completed.connect(self._dataset_completed)
         dialog.finished.connect(self._dataset_closed)

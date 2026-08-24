@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -15,6 +16,23 @@ from eyetracker.screen.geometry import MonitorGeometry
 from eyetracker.tracking.tracker import Tracker
 
 
+@dataclass(frozen=True, slots=True)
+class DatasetPhase:
+    """One pass of a capture, recorded under its own label.
+
+    Offline replay has to be able to fit on one pass and score on another,
+    the way the live pipeline fits a calibration and then benchmarks it. A
+    single-pass dataset can only ever be scored in-sample, which is what made
+    the earlier 143-frame recording agree with experiments that live sessions
+    then contradicted (docs/RESEARCH_LOG.md, Finding 34).
+    """
+
+    name: str
+    targets: tuple[CalibrationTarget, ...]
+    title: str
+    instruction: str
+
+
 class DatasetCaptureDialog(QDialog):
     completed = Signal(object, int, int, object)
 
@@ -22,23 +40,22 @@ class DatasetCaptureDialog(QDialog):
         self,
         tracker: Tracker,
         monitor: MonitorGeometry,
-        targets: tuple[CalibrationTarget, ...],
+        phases: tuple[DatasetPhase, ...],
         recorder: DatasetRecorder,
         parent=None,
     ) -> None:
         super().__init__(parent)
+        if not phases:
+            raise ValueError("dataset capture needs at least one phase")
         self.tracker = tracker
         self.monitor = monitor
         self.recorder = recorder
-        self.session = CalibrationSession(
-            targets,
-            settle_seconds=0.30,
-            collect_seconds=1.50,
-            min_samples_per_target=10,
-            min_confidence=recorder.minimum_confidence,
-        )
+        self.phases = phases
+        self._phase_index = 0
+        self._awaiting_space = True
         self._last_sequence = -1
         self._stopped = False
+        self.session = self._session_for(phases[0])
         self.setWindowTitle("OpenGaze - developer dataset capture")
         self.setWindowModality(Qt.WindowModality.ApplicationModal)
         self.setWindowFlags(
@@ -51,9 +68,29 @@ class DatasetCaptureDialog(QDialog):
         self._timer.setInterval(16)
         self._timer.timeout.connect(self._tick)
 
+    def _session_for(self, phase: DatasetPhase) -> CalibrationSession:
+        return CalibrationSession(
+            phase.targets,
+            settle_seconds=0.45,
+            # Long enough that a full window is worth many frames now that the
+            # recorder no longer throttles, short enough that three passes of
+            # 25 targets stay under about five minutes.
+            collect_seconds=1.20,
+            min_samples_per_target=8,
+            min_confidence=self.recorder.minimum_confidence,
+        )
+
+    @property
+    def phase(self) -> DatasetPhase:
+        return self.phases[self._phase_index]
+
     @property
     def session_directory(self) -> Path:
         return self.recorder.session_directory
+
+    @property
+    def progress(self) -> float:
+        return (self._phase_index + self.session.progress) / len(self.phases)
 
     def start(self) -> None:
         self.recorder.start()
@@ -64,13 +101,21 @@ class DatasetCaptureDialog(QDialog):
         result = self.tracker.latest_result(self._last_sequence)
         if result is not None:
             self._last_sequence = result.sequence
+        if self._awaiting_space:
+            self.update()
+            return
         target = self.session.target
         prior_sample_count = len(self.session.samples)
         self.session.update(result)
         if result is not None and len(self.session.samples) > prior_sample_count:
-            self.recorder.submit(result, target)
+            self.recorder.submit(result, target, self.phase.name)
         if self.session.phase is CollectionPhase.COMPLETE:
-            self._finish_capture()
+            if self._phase_index + 1 < len(self.phases):
+                self._phase_index += 1
+                self.session = self._session_for(self.phase)
+                self._awaiting_space = True
+            else:
+                self._finish_capture()
         self.update()
 
     def _finish_capture(self) -> None:
@@ -94,11 +139,45 @@ class DatasetCaptureDialog(QDialog):
             self.recorder.stop(complete=False)
         super().reject()
 
-    def paintEvent(self, event: QPaintEvent) -> None:
-        del event
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#050914"))
+    def _paint_instruction(self, painter: QPainter) -> None:
+        painter.setPen(QColor("#f8fafc"))
+        font = painter.font()
+        font.setPixelSize(30)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(
+            60,
+            round(self.height() * 0.32),
+            self.width() - 120,
+            60,
+            Qt.AlignmentFlag.AlignHCenter,
+            self.phase.title,
+        )
+        font.setPixelSize(19)
+        font.setBold(False)
+        painter.setFont(font)
+        painter.setPen(QColor("#bfdbfe"))
+        painter.drawText(
+            120,
+            round(self.height() * 0.32) + 78,
+            self.width() - 240,
+            160,
+            int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap),
+            self.phase.instruction,
+        )
+        painter.setPen(QColor("#fde68a"))
+        font.setPixelSize(16)
+        painter.setFont(font)
+        painter.drawText(
+            60,
+            round(self.height() * 0.66),
+            self.width() - 120,
+            40,
+            Qt.AlignmentFlag.AlignHCenter,
+            f"Пасс {self._phase_index + 1} из {len(self.phases)}  ·  пробел — начать",
+        )
+
+    def _paint_target(self, painter: QPainter) -> None:
         target = self.session.target
         x = round(target.x * self.width() / self.monitor.pixel_width)
         y = round(target.y * self.height() / self.monitor.pixel_height)
@@ -118,48 +197,47 @@ class DatasetCaptureDialog(QDialog):
         font.setPixelSize(23)
         font.setBold(True)
         painter.setFont(font)
-        painter.drawText(
-            0,
-            32,
-            self.width(),
-            42,
-            Qt.AlignmentFlag.AlignHCenter,
-            "Developer dataset capture",
-        )
+        painter.drawText(0, 32, self.width(), 42, Qt.AlignmentFlag.AlignHCenter, self.phase.title)
         font.setPixelSize(15)
         font.setBold(False)
         painter.setFont(font)
-        painter.setPen(QColor("#fde68a"))
+        painter.setPen(QColor("#bfdbfe"))
         painter.drawText(
             40,
             76,
             self.width() - 80,
             46,
             Qt.AlignmentFlag.AlignHCenter,
-            "Camera frames, normalized faces, eye crops and landmarks are being saved to disk.",
+            self.phase.instruction,
         )
-        painter.setPen(QColor("#bfdbfe"))
-        painter.drawText(
-            40,
-            108,
-            self.width() - 80,
-            46,
-            Qt.AlignmentFlag.AlignHCenter,
-            "Keep looking at the target while gently moving your head left/right and up/down.",
-        )
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor("#050914"))
+        if self._awaiting_space:
+            self._paint_instruction(painter)
+            return
+        self._paint_target(painter)
+
         painter.setPen(QColor("#cbd5e1"))
+        font = painter.font()
+        font.setPixelSize(15)
+        painter.setFont(font)
         painter.drawText(
             40,
             self.height() - 64,
             self.width() - 80,
             30,
             Qt.AlignmentFlag.AlignHCenter,
-            f"{round(self.session.progress * 100)}%  |  Esc to stop and keep a partial dataset",
+            f"{round(self.progress * 100)}%  ·  {self.recorder.written_samples} кадров записано"
+            "  ·  Esc — остановить и сохранить частичный набор",
         )
         painter.fillRect(
             0,
             self.height() - 8,
-            round(self.width() * self.session.progress),
+            round(self.width() * self.progress),
             8,
             QColor("#f59e0b"),
         )
@@ -167,5 +245,9 @@ class DatasetCaptureDialog(QDialog):
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape:
             self.reject()
+            return
+        if self._awaiting_space and event.key() == Qt.Key.Key_Space:
+            self._awaiting_space = False
+            self.session.restart_settle()
             return
         super().keyPressEvent(event)

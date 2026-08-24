@@ -141,9 +141,7 @@ def test_rigid_solve_ignores_intrinsics_face_scale() -> None:
     face = _synthetic_face(translation=true_translation, face_scale=1.15)
 
     unscaled = SolvePnPHeadPoseEstimator().estimate(face, (1280, 720))
-    with_face_scale = SolvePnPHeadPoseEstimator(_make_intrinsics(1.15)).estimate(
-        face, (1280, 720)
-    )
+    with_face_scale = SolvePnPHeadPoseEstimator(_make_intrinsics(1.15)).estimate(face, (1280, 720))
 
     assert with_face_scale.tz == pytest.approx(unscaled.tz, rel=1e-6)
     assert with_face_scale.tz < 650.0 * 0.95

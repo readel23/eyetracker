@@ -54,9 +54,7 @@ def _synthetic_ba_observations(
         for column, yaw in enumerate(np.linspace(-13.0, 13.0, 7)):
             rotation = np.radians(np.asarray([pitch, yaw, 1.5 * np.sin(row + column)]))
             distance = 620.0 + depth_range_mm * 0.5 * np.sin(row * 1.7 + column * 0.9)
-            translation = np.asarray(
-                [55.0 * np.sin(column), 38.0 * np.cos(row), distance]
-            )
+            translation = np.asarray([55.0 * np.sin(column), 38.0 * np.cos(row), distance])
             points, _ = cv2.projectPoints(scaled_model, rotation, translation, matrix, np.zeros(5))
             points = points.reshape(-1, 2) + rng.normal(0.0, noise_px, (len(scaled_model), 2))
             facial_rotation, _ = cv2.Rodrigues(rotation)

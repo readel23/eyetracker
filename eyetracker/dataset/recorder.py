@@ -19,7 +19,7 @@ from eyetracker.compat import UTC, write_image
 from eyetracker.screen.geometry import MonitorGeometry
 from eyetracker.vision.models import VisionResult
 
-DATASET_VERSION = 3
+DATASET_VERSION = 4
 
 
 def create_dataset_session(base_directory: Path, now: datetime | None = None) -> Path:
@@ -37,6 +37,7 @@ def create_dataset_session(base_directory: Path, now: datetime | None = None) ->
 @dataclass(frozen=True, slots=True)
 class DatasetPacket:
     timestamp: float
+    phase: str
     target_x: float
     target_y: float
     confidence: float
@@ -67,6 +68,12 @@ class DatasetRecorder:
 
     FIELDNAMES = (
         "sample_id",
+        # Which pass of the capture this frame belongs to. Offline replay
+        # needs to fit on one pass and score on another, exactly as the
+        # live pipeline fits a calibration and then benchmarks it; without
+        # this column every frame looks alike and only an in-sample score
+        # is possible, which is what made the earlier proxy misleading.
+        "phase",
         "timestamp",
         "target_x",
         "target_y",
@@ -104,9 +111,14 @@ class DatasetRecorder:
         self.monitor = monitor
         self.targets = targets
         self.minimum_confidence = minimum_confidence
+        self.phase_counts: dict[str, int] = {}
         self.minimum_interval_seconds = minimum_interval_seconds
         self.capture_context = capture_context or {}
-        self._queue: queue.Queue[DatasetPacket | None] = queue.Queue(maxsize=32)
+        # Four JPEGs and a compressed npz per sample, at up to 30 samples a
+        # second once the interval throttle is off. 32 slots was about one
+        # second of slack and would drop frames non-uniformly, biasing the
+        # dataset toward whatever the writer happened to keep up with.
+        self._queue: queue.Queue[DatasetPacket | None] = queue.Queue(maxsize=192)
         self._thread: threading.Thread | None = None
         self._last_submitted_timestamp = float("-inf")
         self.written_samples = 0
@@ -127,7 +139,9 @@ class DatasetRecorder:
         )
         self._thread.start()
 
-    def submit(self, result: VisionResult, target: CalibrationTarget) -> bool:
+    def submit(
+        self, result: VisionResult, target: CalibrationTarget, phase: str = "capture"
+    ) -> bool:
         if not self.is_running or not self._is_acceptable(result):
             return False
         if result.timestamp_unix - self._last_submitted_timestamp < self.minimum_interval_seconds:
@@ -138,6 +152,7 @@ class DatasetRecorder:
         assert result.calibration_features is not None
         packet = DatasetPacket(
             timestamp=result.timestamp_unix,
+            phase=phase,
             target_x=target.x,
             target_y=target.y,
             confidence=result.confidence,
@@ -231,6 +246,7 @@ class DatasetRecorder:
             "monitor": geometry_fingerprint(self.monitor),
             "capture_context": self.capture_context,
             "targets": [asdict(target) for target in self.targets],
+            "phase_counts": dict(self.phase_counts),
             "written_samples": self.written_samples,
             "dropped_samples": self.dropped_samples,
             "error": self.last_error,
@@ -252,6 +268,7 @@ class DatasetRecorder:
                         break
                     sample_id = self.written_samples
                     writer.writerow(self._write_packet(packet, sample_id))
+                    self.phase_counts[packet.phase] = self.phase_counts.get(packet.phase, 0) + 1
                     output.flush()
                     self.written_samples += 1
         except (OSError, ValueError, cv2.error) as exc:
@@ -282,6 +299,7 @@ class DatasetRecorder:
         vector = packet.gaze_vector
         return {
             "sample_id": sample_id,
+            "phase": packet.phase,
             "timestamp": packet.timestamp,
             "target_x": packet.target_x,
             "target_y": packet.target_y,
