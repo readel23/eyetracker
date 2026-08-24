@@ -5973,19 +5973,27 @@ rather than just a disappointing number.
 
 ### Where the 0.63 deg actually sits
 
+Adding in quadrature, and splitting the image half by how much of it the
+iris motion actually explains (r = 0.37, so r-squared = 0.14 of the
+variance):
+
 ```
-geometry, pose and warp        0.113 deg   measured, small
-real fixational eye motion    ~0.19  deg   conjugate at r = 0.93
-alignment roughness            0.184 deg   averageable, but tiny
-sensor texture                 small        denoising gains 15% and biases
-remainder                     ~0.3   deg   the encoder's response to
-                                            genuine small image changes
+total wander                   0.643 deg
+  geometry, pose and warp      0.113 deg    measured directly, case C
+  image                        0.608 deg    measured directly, case D
+    explained by iris motion   0.225 deg    real gaze, correctly reported
+    not explained              0.565 deg    the encoder responding to
+                                            changes gaze does not depend on
 ```
 
-The remainder is the only large, addressable piece left, and nothing
-applied *after* the network reaches it -- not filtering, not averaging, not
-alignment. What targets it directly is a consistency objective during
-fine-tuning: penalise the network for changing its answer when the input
-changes in ways gaze does not depend on. That is a change to the model
-rather than to the pipeline, and it is now the only lead with a measured
-mechanism behind it.
+The unexplained part is not a footnote, it is the bulk of it. Removing it
+entirely would take the wander from 0.643 to about 0.25 deg -- 33 px down to
+13 px on this monitor -- which is the difference between the current
+still-head number and something close to the goal.
+
+Nothing applied *after* the network reaches it: not temporal filtering, not
+averaging, not alignment, all now measured and closed. What targets it
+directly is a consistency objective during fine-tuning -- penalise the
+network for changing its answer when the input changes in ways gaze does not
+depend on. That is a change to the model rather than to the pipeline, and it
+is the only remaining lead with a measured mechanism and a quantified prize.
