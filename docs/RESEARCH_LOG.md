@@ -6063,3 +6063,71 @@ drifted about 0.9 deg from stock in a single epoch, which is larger than the
 entire error being fixed. The loss is now reported in degrees -- sensitivity
 in deg/px, drift in deg -- because weighing a sensitivity against a drift is
 unreadable in squared radians, and the anchor weight starts at 20.
+
+### Finding 43 — the sensitivity was fixed, and the wander did not follow
+
+The first candidate: Jacobian form, translation only, +-0.5 px, anchor weight
+20, layer4, four epochs. Training behaved exactly as intended once BatchNorm
+was frozen -- sensitivity 0.492 -> 0.387 deg/px across epochs with 0.05 deg of
+drift from stock.
+
+Scored against the gates fixed beforehand
+(`scripts/compare_gaze_models.py`):
+
+```
+metric              old       new    change   gate
+jitter_F, deg     0.607     0.589       -3%   FAIL   improve at least 15%
+still, px        34.096    32.238       -5%   pass
+motion, px      265.534   258.086       -3%   pass
+bias, px         17.082    22.136      +30%   FAIL
+
+jitter_D, deg     0.618     0.618        0%   reported
+sensitivity       0.364     0.273      -25%   reported
+train, px        13.608    13.653        0%   reported
+```
+
+Verdict REJECT, and the reason is the interesting part. **The objective
+worked and the hypothesis did not.** Crop-alignment sensitivity fell 25%,
+measured by the evaluator's own code on its own frames with a perturbation
+the training never saw -- so this is not the training loss admiring itself.
+And the wander it was supposed to explain moved 3%.
+
+That is an intervention falsifying a causal claim that correlation had made
+look strong. The magnitudes had lined up almost exactly: 0.545 deg per pixel
+against 0.085 deg of pose jitter working out to 1.4 px of crop displacement,
+predicting the observed 0.65 deg. Finding 39 already showed smoothing the
+pose did not help and Finding 42 showed the response was a smooth slope
+rather than rough ground; this closes it from the other side, by removing
+the sensitivity itself and watching nothing happen.
+
+It is also arithmetically consistent with what was already measured. Case C
+-- alignment varying, image frozen -- was 0.113 deg. Alignment could never
+have accounted for more than that, so removing a quarter of the sensitivity
+to it could only ever buy a few percent. The 3% is what the decomposition
+predicted; the earlier framing simply gave the matching magnitudes more
+weight than the decomposition.
+
+Bias grew 17.1 -> 22.1 px, about 5 px, consistent with the 0.05 deg of
+sanctioned drift. Small in absolute terms but a real regression, and the gate
+was set in advance, so REJECT stands rather than being renegotiated now that
+the number is known.
+
+### What this changes
+
+The remaining 0.565 deg is the encoder responding to the image, and the
+image's frame-to-frame variation is *not* crop alignment -- the crop barely
+moves. It is the eye region itself changing: the eye drifting, the lid, the
+pupil, reflections, sensor grain.
+
+So the perturbation to be invariant to should be the one that actually
+occurs, not a synthetic shift. Within a single target the user is fixating
+one dot, so the ground-truth gaze is constant across that target's 27 frames
+by construction, and any difference the network reports between two of them
+is error by definition. That makes temporal consistency *within a fixation*
+the correctly-targeted objective, using real image variation rather than an
+invented one, and it needs no new data.
+
+The caveat to carry into it: about 0.19 deg of within-fixation motion is real
+drift the network is right to see. Suppressing it is arguably what a cursor
+wants, but it is signal being discarded, and the accuracy gates exist to
+catch it going too far.
