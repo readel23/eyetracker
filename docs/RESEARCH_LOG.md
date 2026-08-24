@@ -5722,3 +5722,86 @@ correction from head-following frames rather than from a centre-held stage,
 so pose and target position are correlated there in a way they are not
 live. It lands close anyway, but a future capture should add a fourth
 centre-held pass to remove the difference entirely.
+
+### Finding 36 — the still-head error is not bias, and the appearance features cost accuracy
+
+With a trustworthy replay, the still-head number finally decomposes.
+
+**It is not a sampling problem.** Fitting the screen model on a growing,
+screen-spanning subset of the calibration pass and scoring on the shifted
+grid (`check_calibration_density.py`) flattens at about 20 targets: 37.2,
+34.5, 33.8, 28.3, 26.6, 27.5 px for 6/9/12/16/20/25 targets. The moving pass
+is flat at ~133 px throughout, completely insensitive to how many
+calibration targets it was given. More calibration points would cost the
+user time for nothing.
+
+**It is not drift between passes.** A whole-pass constant offset fitted on
+half the still targets and applied to the other half makes it slightly worse
+(29.7 -> 32.0), and a full affine barely moves it (30.5)
+(`check_between_pass_drift.py`). On the moving pass the same offset does help
+(140 -> 114), which is the yaw-driven error, not drift.
+
+**It is not bias at all.** Split each target's 1.2 s window in half and the
+two cloud centres sit 29.0 px apart -- as large as the 27.5 px "bias" itself,
+and averaging the whole window (27.5) is barely better than half of it (32.4
+/ 28.3). The estimate wanders; it does not sit still and miss.
+
+Attributing the wander within a target, head still:
+
+```
+screen point        35.9 px
+neural gaze angle   0.630 deg   (32.8 px at 52 px/deg)
+head pose angle     0.085 deg   (4.4 px equivalent)
+iris centre         0.0017 normalized units
+```
+
+Essentially all of it is the network. The pose is seven times steadier, so
+no amount of geometry work touches this.
+
+Finding 9's exposure-hunting explanation does not survive either: within a
+target the crop's own brightness spans only 2.4 of 255, and standardizing
+each crop by its own mean and standard deviation changes the wander not at
+all (0.648 against 0.650 deg). CLAHE is 17% worse; greyscale 7% better,
+which is inside the noise (`check_photometric_stability.py`). Feeding the
+stored crops back through the shipped model reproduces 0.650 deg against the
+0.630 measured from stored features, which also re-validates the replay at
+the inference level.
+
+### Finding 37 — appearance features overfit, and cost 18% under head motion
+
+Every shipped family, fitted on the calibration pass and scored on the two
+held-out passes (`sweep_replay_families.py`):
+
+```
+family              train   still  still+p   motion  motion+p
+ray-affine           33.1    27.5     31.8    133.2      68.0
+ray-appearance-12    19.1    33.0     35.4    179.5      77.2
+ray-appearance-20    15.0    28.9     32.2    191.7      83.2
+ray-local            29.0    25.8     33.0    133.2      69.0
+ray-local-dense      20.0    28.1     31.1    133.2      69.8
+ray-local-flex       25.7    26.7     30.3    133.2      69.5
+```
+
+`ray-appearance-20` is what production selected. It has the best in-sample
+score by a wide margin (15.0) and the worst held-out moving score (83.2).
+That is textbook overfitting, and the mechanism is plausible: the appearance
+embedding encodes head pose implicitly, so a model leaning on it latches
+onto pose-specific appearance and breaks when the pose changes.
+
+The effect is robust within this dataset -- across all six calibration
+subset sizes the geometric families sit at 130-135 px on the moving pass
+while the appearance families sit at 165-195.
+
+The live session agrees and was overruled by its own machinery: its report
+reads "Independent holdout selected ray-affine ... Adaptive holdout selected
+ray-appearance-20", and the adaptive one is what shipped.
+
+### On the 10 px goal
+
+10 px is 0.19 deg at this geometry. The network's own output wanders 0.63 deg
+with the head still and the crop's brightness steady, and a per-target median
+over 27 frames of correlated noise cannot average that down to 0.19. The
+number is below the fixational stability of the measurement itself, and
+commercial trackers quote 0.5-1 deg for exactly this reason. Reducing the
+network's wander is the only thing that moves it, and that is a different
+problem from every one this log has worked on so far.
