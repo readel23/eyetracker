@@ -6131,3 +6131,70 @@ The caveat to carry into it: about 0.19 deg of within-fixation motion is real
 drift the network is right to see. Suppressing it is arguably what a cursor
 wants, but it is signal being discarded, and the accuracy gates exist to
 catch it going too far.
+
+### Finding 44 — the right objective, and two ideas that died fast
+
+Three candidates, one useful.
+
+**Temporal consistency within a fixation.** Random pairs of frames from the
+same target, whose ground-truth gaze is identical by construction, trained on
+all layers for six epochs:
+
+```
+metric              old       new    change   gate
+jitter_F, deg     0.607     0.544      -10%   FAIL   improve at least 15%
+still, px        34.096    31.909       -6%   pass
+motion, px      265.534   272.038       +2%   pass
+bias, px         17.082    13.646      -20%   pass
+sensitivity       0.364     0.443      +22%   reported
+train, px        13.608    10.937      -20%   reported
+```
+
+Still REJECT, but compare it against the translation candidate, which bought
+a 25% sensitivity reduction and 3% of jitter. Here jitter falls 10% while
+accuracy *improves* 6% and bias improves 20%. Everything moves the right way
+at once; only the bar is unmet. Translation sensitivity rises 22%, which is
+consistent -- that axis was never trained and was never the one that
+mattered.
+
+Worth noting the training metric barely moved (2.21 -> 2.01 deg of
+random-pair disagreement) while the evaluated jitter fell 10%. The training
+statistic is a poor proxy for the thing being bought; the evaluator is the
+judge.
+
+**Iris geometry as a second sensor.** The landmark-derived eye-in-head signal
+wanders 0.19 deg within a fixation against the network's 0.35, which looked
+like a steadier sensor waiting to be fused. Fitted as a full screen
+predictor, geometry alone gives 350 px of held-out error against the
+network's 44, with 29 px of jitter against 37 -- steady but blind, the
+classic case for a complementary filter taking slow from one and fast from
+the other.
+
+It fails. At every window, adding geometry's high-pass makes both numbers
+worse than plain smoothing of the network alone (window 9: 30.5 px / 26.1 px
+at gain 0, against 39.2 / 37.8 at gain 1.0).
+
+The reason is a mistake worth recording. The geometry model needed a ridge
+strength of 10 to generalize at all, which shrinks it hard toward its mean --
+and a predictor that barely responds to its inputs has low jitter for free. I
+read unresponsiveness as steadiness. Low variance is only evidence of
+stability in an estimator that is otherwise tracking.
+
+**Projecting out the nuisance subspace.** Within a fixation the ground truth
+is constant, so every direction the embedding moves in during those frames is
+nuisance by definition. Pooling that within-fixation scatter across targets
+and projecting its principal directions out of the 512-dimensional embedding
+needs no retraining at all.
+
+It fails immediately -- removing even one direction costs both numbers (28.9
+px / 38.2 px to 34.1 / 43.8), and it degrades monotonically from there. The
+within-fixation directions are not separable from gaze; they are the same
+directions. Jitter rising as well as error is the tell: the projection is
+removing information the mapping was using, not noise it was suffering.
+
+A useful by-product of the fusion table: plain causal smoothing of the
+network trades well on this data -- a five-frame window cuts jitter 38.2 ->
+28.0 px for one pixel of accuracy, and fifteen frames reaches 22.7 px for
+three. Production already runs a temporal filter, so this is not free money,
+but it does say the wander is not immune to averaging the way Finding 9's
+12.5% ceiling suggested; that ceiling was measured on a different statistic.

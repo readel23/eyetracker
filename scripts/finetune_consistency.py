@@ -77,7 +77,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--mode", choices=("cons", "jac"), default="jac")
+    parser.add_argument("--mode", choices=("cons", "jac", "temporal"), default="jac")
     parser.add_argument("--shift-px", type=float, default=0.5)
     parser.add_argument("--consistency-weight", type=float, default=1.0)
     parser.add_argument("--anchor-weight", type=float, default=20.0)
@@ -105,10 +105,25 @@ def main() -> None:
     config = GazeConfig()
     estimator = ETHXGazeEstimator(config, intrinsics)
 
-    crops, _ = load_crops(arguments.dataset, "calibration", intrinsics, config)
+    crops, targets = load_crops(arguments.dataset, "calibration", intrinsics, config)
     if not crops:
         raise SystemExit("no calibration crops found")
     print(f"loaded {len(crops)} training crops")
+
+    # Frames grouped by the dot the user was looking at. Within one group the
+    # ground-truth gaze is constant by construction -- the dot did not move --
+    # so any difference the network reports between two of them is error, and
+    # no synthetic perturbation has to be invented to expose it.
+    fixations: dict[tuple[float, float], list[int]] = {}
+    for index, target in enumerate(targets):
+        fixations.setdefault((round(target[0], 1), round(target[1], 1)), []).append(index)
+    partner = np.arange(len(crops))
+    for members in fixations.values():
+        if len(members) > 1:
+            for index in members:
+                others = [other for other in members if other != index]
+                partner[index] = int(np.random.default_rng(index).choice(others))
+    print(f"grouped into {len(fixations)} fixations")
 
     # The same preprocessing the estimator uses, done once for the whole set.
     stack = np.stack(
@@ -175,7 +190,13 @@ def main() -> None:
             batch = inputs[index]
             began = time.perf_counter()
 
-            if arguments.mode == "jac":
+            if arguments.mode == "temporal":
+                # The partner is a different frame of the same fixation, so
+                # the pair shares a ground truth without sharing an image.
+                current = model(batch)[0]
+                other = model(inputs[torch.from_numpy(partner)[index]])[0]
+                consistency = (other - current).pow(2).sum(dim=1).mean()
+            elif arguments.mode == "jac":
                 offsets = torch.randn(2, generator=generator)
                 offsets = offsets / max(float(offsets.norm()), 1e-6) * arguments.shift_px
                 plus = model(shifted(batch, float(offsets[0]), float(offsets[1])))[0]
@@ -204,6 +225,9 @@ def main() -> None:
         # Reported in degrees rather than as raw squared radians: the whole
         # point is to weigh a sensitivity against a drift, and that trade is
         # unreadable in the units the loss happens to use.
+        # For the temporal mode this is a within-fixation disagreement in
+        # degrees rather than a per-pixel slope, but both are "how much the
+        # answer moves when it should not", so one column serves.
         sensitivity_deg = np.degrees(np.sqrt(totals["consistency"] / batches))
         drift_deg = np.degrees(np.sqrt(totals["anchor"] / batches))
         print(
