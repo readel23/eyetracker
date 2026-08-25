@@ -6386,3 +6386,56 @@ now applies the same head-pose correction the replay does, basis_order=3
 fitted on half the pass's targets and scored on the other half, and *both*
 the baseline and the candidate are re-measured through it. Whichever way that
 lands, it is measured on the same footing as before.
+
+### Finding 49 — a candidate passes, and the failure was the instrument
+
+With the moving pass scored through production's own head-pose correction
+instead of a fixed-rotation stand-in, both models re-measured on the same
+footing:
+
+```
+metric              old       new    change   gate
+jitter_F, deg     0.607     0.507      -16%   pass
+still, px        34.096    24.929      -27%   pass
+motion, px       75.069    74.096       -1%   pass
+bias, px         17.082    14.974      -12%   pass
+
+jitter_D, deg     0.618     0.568       -8%   reported
+sensitivity       0.364     0.456      +25%   reported
+train, px        13.608    13.575       -0%   reported
+```
+
+**ACCEPT.** Temporal consistency within a fixation, weight 2, anchor 40, all
+layers, nine epochs, 0.284 deg of drift from stock.
+
+The repaired guard rail is the whole story of the last hour. The baseline
+reads 75.1 px on it against 282 on the broken one, so the inflation was
+threefold as suspected. And the candidate goes from +6% to -1%: the moving
+regression that failed the gate never existed. It was the fixed-rotation
+stand-in failing to cover a pose-dependent correction, and it hurt the
+candidate more than the baseline because their pose responses differ
+slightly.
+
+Worth stating plainly, because the temptation ran the other way: the number
+that changed was the measurement, not the requirement. The bar has read
+"jitter -15%, accuracy within 5%" since before any training existed, and it
+still does.
+
+Sensitivity to crop translation rises 25%, which is expected and harmless --
+that axis was never trained, was shown in Finding 43 to have almost no
+bearing on the wander, and nothing downstream depends on it.
+
+### What this does not yet justify
+
+This is one checkpoint, fine-tuned on one session's calibration pass, scored
+on two held-out passes from the same sitting, same camera, same lighting,
+same day. Every offline result of that shape in this log has been checked
+against a live session twice, and twice it did not survive -- the face model
+predicted a 64% improvement and cost sixfold, and the family comparison
+reversed across 25 sessions.
+
+So the sequence is live confirmation first, shipping second. And when it does
+ship it changes an architectural fact: the gaze model becomes per-user and
+per-camera rather than a shared asset, which needs the same treatment the
+face model got -- stored beside the profile, applied only when present, and
+disabled by a single flag.
