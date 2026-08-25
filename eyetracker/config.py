@@ -12,10 +12,36 @@ def default_model_path() -> Path:
     return Path(__file__).resolve().parent.parent / "models" / "face_landmarker.task"
 
 
+# A gaze model fine-tuned on one person, written by
+# scripts/export_personal_gaze_model.py. Off by default: it is per-user and
+# per-camera, unlike the shipped checkpoint, and offline evidence of exactly
+# this shape has twice failed to survive a live session in this project
+# (docs/RESEARCH_LOG.md, Findings 33 and 38). Turn it on only to measure it
+# against the stock model on the same machine, and delete the file to revert.
+def _personal_gaze_enabled() -> bool:
+    """Read the switch from the environment so an A/B needs no code edit.
+
+    Comparing a fine-tuned model against the stock one has to be two runs on
+    the same machine minutes apart, and asking someone to edit a constant
+    between them invites forgetting which run was which.
+    """
+    return os.getenv("OPENGAZE_PERSONAL_GAZE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def personal_gaze_model_path() -> Path:
+    return Path.home() / "AppData" / "Local" / "OpenGaze" / "personal_gaze_model.safetensors"
+
+
 def default_gaze_model_path() -> Path:
     configured = os.getenv("OPENGAZE_GAZE_MODEL")
     if configured:
         return Path(configured).expanduser().resolve()
+    # Checked before the shipped file so that enabling the flag needs no other
+    # change, and so that a missing personal file silently falls back rather
+    # than failing to start.
+    personal = personal_gaze_model_path()
+    if _personal_gaze_enabled() and personal.is_file():
+        return personal
     return Path(__file__).resolve().parent.parent / "models" / "eth_xgaze_resnet18.safetensors"
 
 

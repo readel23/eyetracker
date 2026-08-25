@@ -397,6 +397,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "Rotation interaction terms were included.": "Учтены совместные повороты головы (рыскание/наклон/крен).",
         "Your face was measured for head-pose solving.": "Геометрия вашего лица измерена для определения позы головы.",
         "Landmark fit error": "Ошибка подгонки точек лица",
+        "Personally fine-tuned gaze model was active for this run.": "В этом прогоне использовалась персонально дообученная модель взгляда.",
         "Measured for diagnostics only; head-pose solving still uses the standard face.": "Только для диагностики: поза головы по-прежнему считается по стандартному лицу.",
         "tilt left": "наклон влево",
         "tilt right": "наклон вправо",

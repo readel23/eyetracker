@@ -56,7 +56,10 @@ from eyetracker.calibration.validation import (
 )
 from eyetracker.camera.calibration import CameraCalibrationStore, CameraIntrinsics
 from eyetracker.camera.camera_manager import CameraManager
-from eyetracker.config import AppConfig
+from eyetracker.config import (
+    AppConfig,
+    personal_gaze_model_path,
+)
 from eyetracker.dataset.recorder import DatasetRecorder, create_dataset_session
 from eyetracker.filtering.factory import create_temporal_filter
 from eyetracker.gaze.factory import create_gaze_estimator
@@ -1891,6 +1894,13 @@ class MainWindow(QMainWindow):
         expression_note = str(getattr(self._calibration_dialog, "expression_refinement_note", ""))
         selection_note = str(getattr(self._calibration_dialog, "model_selection_note", ""))
         face_model_note = str(getattr(self._calibration_dialog, "face_model_note", ""))
+        # Which gaze model produced this run. An A/B between the stock
+        # checkpoint and a personally fine-tuned one is two sessions minutes
+        # apart, and a report that does not say which is which is worth very
+        # little afterwards.
+        gaze_model_note = ""
+        if self.config.gaze.model_path == personal_gaze_model_path():
+            gaze_model_note = self._tr("Personally fine-tuned gaze model was active for this run.")
         self._quality_note = "\n".join(
             note
             for note in (
@@ -1900,6 +1910,7 @@ class MainWindow(QMainWindow):
                 pose_reuse_note,
                 pose_note,
                 face_model_note,
+                gaze_model_note,
                 self._quality_note,
             )
             if note
