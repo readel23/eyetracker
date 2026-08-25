@@ -6350,3 +6350,39 @@ what it is: deliberately blinding the tracker to real movement, not removing
 error. It also explains why the temporal-consistency fine-tuning improved
 the per-target median while costing head-motion accuracy -- it is training
 the network to ignore small real changes, and head motion is made of those.
+
+### Finding 48 — the trade curve, and a candidate that fails on one point
+
+Four fine-tuning candidates, all scored through the gates fixed in advance:
+
+```
+objective            drift   jitter    still   motion     bias
+translation jac      0.05     -3%      -5%      -3%      +30%
+temporal, weight 1   0.21    -10%      -6%      +2%      -20%
+temporal, weight 2   0.28    -16%     -27%      +6%      -12%
+temporal, weight 4   0.58    -20%     -10%     +14%      +10%
+```
+
+Weight 2 is the best of them and fails by one percentage point. Jitter clears
+the 15% bar, still-head accuracy improves by 27% -- the largest accuracy gain
+anything has produced in this investigation -- bias improves 12%, and the
+moving pass regresses 6% against a 5% allowance.
+
+The curve is not monotone, which is the useful part. Weight 4 buys more
+jitter than weight 2 but gives back most of the accuracy (-10% against -27%)
+and doubles the motion cost. There is a genuine optimum near weight 2 rather
+than a straight trade, so the objective is not simply blurring the model
+toward stillness.
+
+The gate stands as written. But the motion metric it turns on is one this log
+already flagged as inflated: 282 px against the validated replay's 83,
+because the evaluator stands in a single fixed rotation for production's
+pose-dependent personal ray corrector, and that substitution only bites when
+the head turns. A guard rail with a known three-fold inflation is not fit to
+decide a one-point question.
+
+So the instrument is being repaired rather than the bar moved: the evaluator
+now applies the same head-pose correction the replay does, basis_order=3
+fitted on half the pass's targets and scored on the other half, and *both*
+the baseline and the candidate are re-measured through it. Whichever way that
+lands, it is measured on the same footing as before.

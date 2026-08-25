@@ -218,6 +218,64 @@ def fit_personal_correction(predictions, targets, monitor):
     ).x
 
 
+POSE_INDICES = [FEATURE_NAMES.index(name) for name in ("head_yaw", "head_pitch", "head_roll")]
+
+
+def pose_basis(states):
+    """Production's shipped basis_order=3 form: linear plus rotation products."""
+    columns = [np.ones(len(states))]
+    columns.extend(states[:, index] for index in range(states.shape[1]))
+    columns.extend(
+        states[:, first] * states[:, second] for first, second in ((0, 1), (0, 2), (1, 2))
+    )
+    return np.column_stack(columns)
+
+
+def with_pose_correction(model, features, targets):
+    """Score with the head-pose correction production also applies.
+
+    Without it the moving figure came out at 282 px against the validated
+    replay's 83, because the stand-in personal corrector here is one fixed
+    rotation while production's is pose-dependent -- and that gap only opens
+    when the head turns. A guard rail with a known three-fold inflation is a
+    poor judge of a decision that turns on one percentage point.
+
+    Fitted on half this pass's targets and scored on the other half,
+    interleaved so both halves span the screen, exactly as the replay does.
+    """
+    raw = np.asarray([model.predict(feature) for feature in features], dtype=np.float64)
+    usable = np.all(np.isfinite(raw), axis=1)
+    features, targets, raw = features[usable], targets[usable], raw[usable]
+    states = features[:, POSE_INDICES]
+    states = states - np.median(states, axis=0)
+
+    keys = sorted({(round(x, 1), round(y, 1)) for x, y in targets})
+    half = {key: index % 2 for index, key in enumerate(keys)}
+    side = np.asarray([half[(round(x, 1), round(y, 1))] for x, y in targets])
+
+    folds = []
+    for holdout in (0, 1):
+        train, test = side != holdout, side == holdout
+        design = pose_basis(states[train])
+        regularization = np.eye(design.shape[1]) * 0.08
+        regularization[0, 0] = 0.0
+        coefficients = np.linalg.solve(
+            design.T @ design + regularization, design.T @ (targets[train] - raw[train])
+        )
+        corrected = raw[test] + pose_basis(states[test]) @ coefficients
+        grouped: dict[tuple[float, float], list] = {}
+        for point, target in zip(corrected, targets[test], strict=True):
+            grouped.setdefault((round(target[0], 1), round(target[1], 1)), []).append(point)
+        errors = [
+            float(np.hypot(*(np.median(np.asarray(points), axis=0) - np.asarray(key))))
+            for key, points in grouped.items()
+            if len(points) >= 3
+        ]
+        if errors:
+            folds.append(float(np.median(errors)))
+    return float(np.mean(folds)) if folds else float("nan")
+
+
 def per_target_median(model, features, targets):
     grouped: dict[tuple[float, float], list] = {}
     for feature, target in zip(features, targets, strict=True):
@@ -307,7 +365,7 @@ def main() -> None:
     model.fit(train_features, train_targets, np.ones(len(train_features)))
     results["train"], _ = per_target_median(model, train_features, train_targets)
     results["still"], results["bias"] = per_target_median(model, *phase_arrays["still"])
-    results["motion"], _ = per_target_median(model, *phase_arrays["motion"])
+    results["motion"] = with_pose_correction(model, *phase_arrays["motion"])
 
     # Jitter, on the still pass, in the normalized frame.
     keys = sorted(grouped["still"])[: arguments.jitter_targets]
