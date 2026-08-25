@@ -6273,3 +6273,80 @@ Any such loop therefore needs a health signal it cannot influence.
 Within-fixation disagreement is one: when the eye holds still and the
 estimate moves, that is error by construction, and no adjustment of a
 displacement can flatter it.
+
+### Finding 46 — correction: most of the wander is real micro-movement, not invented
+
+Finding 41 put only about 14% of the within-fixation wander down to real eye
+motion, from a single correlation between one iris and the network's yaw.
+That was too thin a basis for a number the whole fine-tuning case rests on.
+
+Regressing the network's own reported angles, inside each fixation where the
+ground truth is constant, on everything measurable
+(`scripts/check_wander_explained.py`, adjusted R-squared because 27 frames
+and seven predictors would otherwise score 0.26 on noise alone):
+
+```
+explained by     inputs   adj R2   residual deg      (still, wander 0.660)
+iris                  4     0.51          0.464
+head                  3     0.49          0.469
+iris + head           7     0.61          0.414
+iris common           2     0.39          0.516
+iris difference       2     0.29          0.556
+```
+
+**61% of the wander is accounted for by measurable iris and head
+micro-movement**, not 14%. The unexplained remainder is 0.414 deg, not the
+0.565 deg Finding 40 claimed, and the fine-tuning prize shrinks with it.
+
+The split between the two eyes is the interesting part. Both eyes rotate
+together when gaze moves -- they correlate at 0.93 -- so their half-sum
+carries real motion while their difference carries detector error, vergence
+being effectively fixed at one screen distance. The common component explains
+0.39 and the difference 0.29. So roughly half of the explained wander is the
+eye genuinely moving, which the network is right to report, and half tracks a
+disagreement between the eyes that cannot be gaze.
+
+### Finding 47 — and the measurable half still cannot be subtracted
+
+That 0.29 looked directly actionable: a measured nuisance signal, removable
+without touching the model. Fitted on within-fixation centred data so it
+cannot absorb any between-target structure -- the flaw that sank the
+embedding projection -- and subtracted from the ray's screen intersection
+(`scripts/check_vergence_nuisance.py`):
+
+```
+gain   still err   still jitter   motion err   motion jitter
+ 0.0        28.9           38.2        191.7            49.5
+ 0.5        33.6           40.4        183.1            49.7
+ 1.0        41.4           44.4        182.2            58.7
+ 1.5        51.9           46.2        182.3            60.0
+```
+
+Jitter rises. Subtracting a regressor that is itself noisy injects its noise:
+at an adjusted R-squared of 0.29 the shared variance is not enough to pay for
+what comes with it. Explaining variance and being able to remove it are
+different things, and only the second one helps.
+
+Two false starts on the way are worth keeping, because both were silent. The
+correction first went to `gaze_yaw`/`gaze_pitch` and changed the output by
+nothing at all; then to the direction vector, and again nothing. The ray
+families read neither -- the gaze that reaches the mapping is
+`raw_screen_*`, the physical ray's intersection with the screen. Five
+features out of five hundred and forty carry no weight on their own, and a
+result of exactly zero change is a bug report, not a finding.
+
+### What the jitter actually is
+
+```
+0.660 deg   total within-fixation wander, still head
+  0.39      conjugate eye motion -- real, correctly reported
+  0.29      inter-eye disagreement -- not gaze, but not subtractable either
+  0.414     unexplained residual, the encoder's own
+```
+
+Half of it is the user's eye genuinely drifting during fixation. Suppressing
+that is a legitimate product choice for a cursor, but it should be named for
+what it is: deliberately blinding the tracker to real movement, not removing
+error. It also explains why the temporal-consistency fine-tuning improved
+the per-target median while costing head-motion accuracy -- it is training
+the network to ignore small real changes, and head motion is made of those.
