@@ -6220,3 +6220,56 @@ screen. So the target is real -- the user is watching a point move by that
 much -- and the fine-tuning work is not chasing something a filter has
 already handled. It also sets the scale of what is worth winning: cutting the
 raw wander in half would leave roughly 15-37 px displayed.
+
+### Finding 45 — a stale calibration plus six numbers equals a fresh one
+
+Continuous self-calibration from natural use only makes sense if what decays
+between sessions is small enough to relearn without a target grid. Measured
+over 300 ordered session pairs -- fit on the earlier session's training data,
+score on the later session's benchmark runs, every repair fitted on half that
+run's targets and scored on the other half
+(`scripts/check_cross_session_transfer.py`):
+
+```
+condition     n     none   offset   affine   native
+still       339    103.8     67.5     40.1     41.6
+moving      293    128.0    113.2     70.5    106.5
+```
+
+Yesterday's mapping used today costs 104 px against 42 for a fresh one, so
+the decay is real and large. A constant XY offset recovers only about half of
+it, 67.5 px -- two numbers are not enough, which is the cheap answer and it is
+wrong. A full 2x3 affine recovers all of it: 40.1 px against the native
+model's 41.6.
+
+**Six parameters restore a stale calibration to fresh-calibration quality.**
+That is the number continuous self-calibration would have to estimate
+online, and a few tens of weakly-supervised samples can carry six parameters
+robustly.
+
+The moving row shows affine at 70.5 px beating the native model's 106.5,
+which is not the win it looks like: the affine is fitted on half the scoring
+run's own targets, and on a head-following run those targets carry the
+head-motion error, so it absorbs some of that too. The native model never
+had that advantage. The still row is the clean comparison, both sides
+equally blind to the scoring half.
+
+What this does *not* touch is the within-fixation wander. That is noise
+rather than displacement, identical in every session, and no amount of
+observing natural use averages it away -- Finding 9 measured it correlated
+over 250-300 ms. Self-calibration addresses the between-session gap; the
+0.6 deg jitter stays exactly where it is.
+
+The untested risk is the supervision itself. Clicks are the obvious weak
+label -- people usually look at what they click -- but nothing here measures
+whether that proxy is *unbiased*. A systematic offset between where a user
+looks and where they click would be learned faithfully and would compound,
+and the loop would then be judging its own health with the estimate it had
+already corrupted. This project has produced exactly that failure twice in
+two days, once where reprojection improved while gaze degraded and once
+where I mistook an unresponsive model for a stable one.
+
+Any such loop therefore needs a health signal it cannot influence.
+Within-fixation disagreement is one: when the eye holds still and the
+estimate moves, that is error by construction, and no adjustment of a
+displacement can flatter it.
