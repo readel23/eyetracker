@@ -1240,3 +1240,68 @@ def test_head_correction_still_runs_after_the_physical_ray_was_stabilized(
     assert calls == [True]
     dialog.reject()
     app.processEvents()
+
+
+def _pose_refinement_dialog(monkeypatch, errors: dict[str, float]) -> CalibrationDialog:
+    model = SimpleNamespace(comparison_results=[])
+    pipeline = _FakePipeline(model)
+    dialog = CalibrationDialog(_FakeTracker(pipeline), _monitor())  # type: ignore[arg-type]
+    dialog._model = model
+    dialog._validation_metrics = _metrics()
+    target = CalibrationTarget(960.0, 540.0, "pose-center")
+    dialog.validation = SimpleNamespace(geometry_samples=[], observations=[])
+    dialog.pose_benchmark = SimpleNamespace(
+        training_frames=[object()] * 40,
+        held_out_frames=[object()] * 40,
+        training_samples=[object()] * 40,
+        target=target,
+        errors={},
+        yaw_convention_conflict=False,
+        pitch_convention_conflict=False,
+    )
+    monkeypatch.setattr(
+        "eyetracker.ui.calibration_dialog.pose_metrics_for_model",
+        lambda frames, model, target: (dict(errors), {"left": errors.get("left", 0.0)}),
+    )
+    return dialog
+
+
+def test_head_movement_refinement_is_skipped_when_head_motion_barely_moved_the_point(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Correcting a leak this small costs more variance than it removes.
+
+    Measured against the recorded head-following benchmark runs: the one
+    session whose uncorrected drift sat under the bar was also the only one
+    the fitted correction made worse, on a still head *and* a moving one.
+    """
+    app = QApplication.instance() or QApplication([])
+    # 531 mm across 1920 px: 60 px is about 17 mm, half the 35 mm bar.
+    dialog = _pose_refinement_dialog(monkeypatch, {"center": 10.0, "left": 60.0})
+
+    errors, _ = dialog._decide_pose_refinement()
+
+    assert dialog.pose_refinement_accepted is False
+    assert dialog.pose_refinement_gain == 0.0
+    assert "very little" in dialog.pose_refinement_note
+    assert errors == {"center": 10.0, "left": 60.0}
+    dialog.reject()
+    app.processEvents()
+
+
+def test_a_large_head_motion_leak_still_reaches_the_refinement_decision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    # 400 px is about 111 mm, comfortably past the bar. The motion-direction
+    # conflict is the next gate in line, so seeing *its* note proves the leak
+    # bar let this session through rather than stopping it first.
+    dialog = _pose_refinement_dialog(monkeypatch, {"center": 10.0, "left": 400.0})
+    dialog.pose_benchmark.yaw_convention_conflict = True
+
+    dialog._decide_pose_refinement()
+
+    assert "very little" not in dialog.pose_refinement_note
+    assert "direction could not be confirmed" in dialog.pose_refinement_note
+    dialog.reject()
+    app.processEvents()

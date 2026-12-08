@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from benchmarks.compare_gaze import _gaze_configuration_from_metadata
@@ -14,6 +15,7 @@ from eyetracker.calibration.features import FEATURE_NAMES
 from eyetracker.calibration.points import CalibrationTarget
 from eyetracker.calibration.profile import calibration_context_fingerprint
 from eyetracker.camera.calibration import CameraIntrinsics
+from eyetracker.compat import write_image
 from eyetracker.config import GazeConfig, ScreenConfig
 from eyetracker.dataset.recorder import DatasetRecorder, create_dataset_session
 from eyetracker.dataset.replay import load_calibration_arrays, read_dataset
@@ -70,7 +72,7 @@ def test_dataset_recorder_writes_images_features_and_metadata(tmp_path: Path) ->
     assert metadata["complete"] is True
     assert metadata["contains_identifiable_camera_images"] is True
     assert metadata["written_samples"] == 3
-    assert metadata["dataset_version"] == 3
+    assert metadata["dataset_version"] == 4
     assert metadata["calibration_feature_names"] == list(FEATURE_NAMES)
     assert metadata["capture_context"]["calibration"]["camera_intrinsics"] is not None
     replay_config, replay_intrinsics = _gaze_configuration_from_metadata(
@@ -121,3 +123,64 @@ def test_dataset_stop_does_not_block_after_writer_has_already_failed(tmp_path: P
     recorder.stop(complete=True)
 
     assert recorder._thread is None
+
+
+def test_dataset_images_write_to_a_non_ascii_path(tmp_path: Path) -> None:
+    """`cv2.imwrite` silently fails on paths it cannot fit in the ANSI codepage.
+
+    Every Russian-locale Windows install hits this by default -- "Документы"
+    is the standard Documents folder name -- and a real capture there ended
+    with zero written samples and a mojibake error message.
+    """
+    destination = tmp_path / "Документы" / "data" / "frames" / "000000.jpg"
+
+    write_image(destination, np.zeros((8, 8, 3), dtype=np.uint8), (cv2.IMWRITE_JPEG_QUALITY, 90))
+
+    assert destination.exists()
+    assert destination.stat().st_size > 0
+
+
+def test_recorder_labels_each_sample_with_its_capture_phase(tmp_path):
+    """Replay fits on one pass and scores on another; the label is what splits them."""
+    session_directory = create_dataset_session(tmp_path)
+    recorder = DatasetRecorder(
+        session_directory,
+        MonitorGeometry.from_config(ScreenConfig()),
+        (CalibrationTarget(100.0, 200.0, "a"),),
+        minimum_interval_seconds=0.0,
+    )
+    target = CalibrationTarget(100.0, 200.0, "a")
+    recorder.start()
+    for index, phase in enumerate(("calibration", "calibration", "still", "motion")):
+        result = replace(_vision_result(index), timestamp_unix=100.0 + index * 0.05)
+        assert recorder.submit(result, target, phase)
+    recorder.stop()
+
+    with (session_directory / "samples.csv").open(newline="", encoding="utf-8") as source:
+        rows = list(csv.DictReader(source))
+    assert [row["phase"] for row in rows] == ["calibration", "calibration", "still", "motion"]
+    metadata = json.loads((session_directory / "metadata.json").read_text(encoding="utf-8"))
+    assert metadata["phase_counts"] == {"calibration": 2, "still": 1, "motion": 1}
+
+
+def test_recorder_without_a_throttle_keeps_consecutive_frames(tmp_path):
+    """The 80 ms default threw away most of a capture that asks for head motion."""
+    session_directory = create_dataset_session(tmp_path)
+    recorder = DatasetRecorder(
+        session_directory,
+        MonitorGeometry.from_config(ScreenConfig()),
+        (CalibrationTarget(100.0, 200.0, "a"),),
+        minimum_confidence=0.05,
+        minimum_interval_seconds=0.0,
+    )
+    target = CalibrationTarget(100.0, 200.0, "a")
+    recorder.start()
+    accepted = sum(
+        recorder.submit(
+            replace(_vision_result(index), timestamp_unix=100.0 + index / 30.0), target, "motion"
+        )
+        for index in range(10)
+    )
+    recorder.stop()
+
+    assert accepted == 10

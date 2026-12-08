@@ -89,3 +89,67 @@ def test_fixation_mode_strongly_reduces_jitter_without_long_saccade_lag() -> Non
     start = len(stationary)
     transition = [gaze_filter.filter(80.0, 0.0, (start + index) / 60.0)[0] for index in range(7)]
     assert transition[-1] >= 72.0
+
+
+def test_filter_parameters_default_to_the_shipped_values(monkeypatch) -> None:
+    monkeypatch.delenv("OPENGAZE_FILTER_MIN_CUTOFF", raising=False)
+    monkeypatch.delenv("OPENGAZE_FILTER_BETA", raising=False)
+
+    config = FilteringConfig()
+
+    assert config.min_cutoff == pytest.approx(1.2)
+    assert config.beta == pytest.approx(0.012)
+
+
+def test_filter_parameters_can_be_overridden_from_the_environment(monkeypatch) -> None:
+    monkeypatch.setenv("OPENGAZE_FILTER_MIN_CUTOFF", "0.1")
+    monkeypatch.setenv("OPENGAZE_FILTER_BETA", "0.004")
+
+    config = FilteringConfig()
+
+    assert config.min_cutoff == pytest.approx(0.1)
+    assert config.beta == pytest.approx(0.004)
+
+
+@pytest.mark.parametrize("value", ["", "  ", "steady", "0", "-1", "1e9", "nan"])
+def test_unusable_filter_overrides_fall_back_rather_than_failing_startup(
+    monkeypatch, value: str
+) -> None:
+    monkeypatch.setenv("OPENGAZE_FILTER_MIN_CUTOFF", value)
+
+    assert FilteringConfig().min_cutoff == pytest.approx(1.2)
+
+
+def test_lower_cutoff_steadies_a_fixation_without_delaying_a_saccade() -> None:
+    """The mechanism behind Finding 63, guarded so a later edit cannot lose it.
+
+    One Euro widens its own cutoff in proportion to the signal's speed, so the
+    steady-state cutoff governs a held fixation and barely participates in a
+    jump. A change that made the steadier setting also the slower one would
+    break the trade this project measured.
+    """
+    rng = np.random.default_rng(63)
+    held = 400.0 + rng.normal(0.0, 8.0, size=120)
+    step_to = 700.0
+
+    def run(min_cutoff: float, beta: float) -> tuple[float, int]:
+        gaze_filter = OneEuroGazeFilter(min_cutoff=min_cutoff, beta=beta)
+        during_fixation = [
+            gaze_filter.filter(value, 0.0, index / 60.0)[0] for index, value in enumerate(held)
+        ]
+        arrival = None
+        for offset in range(120):
+            moment = (len(held) + offset) / 60.0
+            x, _ = gaze_filter.filter(step_to, 0.0, moment)
+            if arrival is None and x >= 400.0 + 0.9 * (step_to - 400.0):
+                arrival = offset
+        return float(np.std(during_fixation[40:])), (arrival if arrival is not None else 120)
+
+    shipped_wander, shipped_arrival = run(1.2, 0.012)
+    steady_wander, steady_arrival = run(0.1, 0.004)
+
+    # A quarter is well inside what the recordings showed -- they gave 57% --
+    # and the synthetic noise here is white, while the real wander is correlated
+    # over 250-300 ms, so the two numbers should not be expected to match.
+    assert steady_wander < shipped_wander * 0.75
+    assert steady_arrival <= shipped_arrival + 2

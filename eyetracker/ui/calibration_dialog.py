@@ -74,7 +74,9 @@ from eyetracker.calibration.validation import (
     ValidationSession,
     calculate_validation_metrics,
     observations_for_model,
+    paired_holdout_error_changes,
 )
+from eyetracker.camera.calibration import CameraCalibrationStore
 from eyetracker.gaze.geometry import gaze_vector_to_angles
 from eyetracker.gaze.models import GazeRay
 from eyetracker.gaze.personal_selection import (
@@ -85,12 +87,21 @@ from eyetracker.gaze.personal_selection import (
     RAW_REQUIRED_SCORE_GAIN,
     fit_personal_ray_candidates,
 )
-from eyetracker.gaze.pose_consistency import PoseConsistentRayCorrector
+from eyetracker.gaze.pose_consistency import (
+    PoseConsistentRayCorrector,
+    stabilization_is_safe,
+)
 from eyetracker.gaze.ray_corrector import ChainedRayCorrector, RayCorrector
 from eyetracker.screen.geometry import MonitorGeometry
 from eyetracker.screen.ray_intersection import intersect_gaze_ray_with_monitor
 from eyetracker.tracking.tracker import Tracker
 from eyetracker.ui.i18n import tr
+from eyetracker.vision.face_model_store import FaceModelStore
+from eyetracker.vision.face_personalization import (
+    APPLY_MEASURED_FACE_MODEL,
+    PersonalizedAnchors,
+    personalize_rigid_anchors,
+)
 
 
 class CalibrationDialog(QDialog):
@@ -100,10 +111,21 @@ class CalibrationDialog(QDialog):
     # how inaccurate the physical ray may be before a 2D residual is allowed.
     _RAW_MEDIAN_LIMIT_PX = RAW_MEDIAN_LIMIT_PX
     _RAW_P95_LIMIT_PX = RAW_P95_LIMIT_PX
+    # Ceilings on how much pose-dependent spread the stabilized physical ray
+    # may still carry, applied relative to the uncorrected ray by
+    # `stabilization_is_safe` so they cannot refuse an improvement outright.
     _POSE_P95_LIMIT_PX = 180.0
     _POSE_STAGE_LIMIT_PX = 140.0
     _MODEL_REQUIRED_GAIN = 0.10
     _MODEL_REGRESSION_TOLERANCE = 0.05
+    # Below this measured head-motion drift the correction has nothing worth
+    # fitting and only adds its own variance. Measured against the recorded
+    # head-following benchmark runs (docs/RESEARCH_LOG.md): the one session
+    # whose uncorrected drift sat under this bar was also the one the fitted
+    # correction made worse on both a still head and a moving one, while
+    # every session above it improved. Thin evidence for the exact value --
+    # it is a parameter to re-measure, like `shrinkage_px`, not a constant.
+    _POSE_REFINEMENT_MIN_LEAK_MM = 35.0
 
     def __init__(
         self,
@@ -116,6 +138,8 @@ class CalibrationDialog(QDialog):
         metric_intrinsics_available: bool = False,
         camera_index: int = 0,
         physical_camera_anchor_mm: np.ndarray | None = None,
+        camera_calibration_store: CameraCalibrationStore | None = None,
+        face_model_store: FaceModelStore | None = None,
     ) -> None:
         super().__init__(parent)
         self.language = language
@@ -128,6 +152,12 @@ class CalibrationDialog(QDialog):
         if anchor is not None and (anchor.shape != (3,) or not np.all(np.isfinite(anchor))):
             raise ValueError("physical camera anchor must contain finite XYZ millimeters")
         self.physical_camera_anchor_mm = None if anchor is None else anchor.copy()
+        self.camera_calibration_store = camera_calibration_store or CameraCalibrationStore()
+        self._face_model_store = face_model_store or FaceModelStore()
+        # Measured at the end of this run, applied from the next one.
+        self.personal_face_model: PersonalizedAnchors | None = None
+        self._original_face_model: np.ndarray | None = None
+        self.face_model_note = ""
         self.monitor = replace(
             monitor,
             camera_offset_mm=(monitor.camera_offset_mm if anchor is None else anchor),
@@ -289,8 +319,7 @@ class CalibrationDialog(QDialog):
         # ever consciously leaning closer/farther, defeating its purpose.
         if self.intrinsics_session.phase == "rotate":
             instruction = self._tr(
-                "Keep looking at the center dot and slowly trace one small circle with "
-                "your head."
+                "Keep looking at the center dot and slowly trace one small circle with your head."
             )
         else:
             instruction = self._tr(
@@ -342,6 +371,23 @@ class CalibrationDialog(QDialog):
         # Never fit a 2D screen mapper on top of a stale mapper. The two
         # physical anchors below operate directly on the neural ray.
         self.tracker.pipeline.set_calibration_model(None)
+        # Publish the face measured by a previous run here, before this one
+        # captures a single feature, so the whole calibration is solved
+        # against one set of anchors. Doing it any later would fit a model on
+        # features from a pose that then changed underneath it. Restored in
+        # `reject` if the user abandons the run, since the profile still in
+        # memory belongs to the anchors that were active before.
+        read_face_model = getattr(self.tracker.pipeline, "personal_face_model", None)
+        set_face_model = getattr(self.tracker.pipeline, "set_personal_face_model", None)
+        if callable(read_face_model) and callable(set_face_model):
+            self._original_face_model = read_face_model()
+            stored_face = (
+                self._face_model_store.load()
+                if self._face_model_store and APPLY_MEASURED_FACE_MODEL
+                else None
+            )
+            if stored_face is not None:
+                set_face_model(stored_face.model_points)
         # A previously saved candidate must not contaminate a new solve. In
         # automatic mode this is explicitly provisional geometry; in manual
         # mode it is the separately measured mount supplied by the user.
@@ -615,6 +661,10 @@ class CalibrationDialog(QDialog):
                         and not accepted
                     ):
                         state = self._tr("move farther without turning")
+                    elif (
+                        self.pose_benchmark.step.key in {"tilt-left", "tilt-right"} and not accepted
+                    ):
+                        state = self._tr("tip farther without turning")
                     elif accepted and self.pose_benchmark._motion_extent_fraction() < 1.0:
                         state = self._tr("continue moving smoothly farther")
                     else:
@@ -633,6 +683,9 @@ class CalibrationDialog(QDialog):
                         translation = f", X {relative[0]:+.0f} мм, Y {relative[1]:+.0f} мм"
                     if translation:
                         translation += f", Z {relative[2]:+.0f} мм"
+                    if self.pose_benchmark.step.key in {"tilt-left", "tilt-right"}:
+                        neutral_roll = self.pose_benchmark.neutral_roll or 0.0
+                        translation = f", крен {result.head_pose.roll - neutral_roll:+.1f}°"
                     self._message = (
                         f"{instruction} Относительный поворот "
                         f"{result.head_pose.yaw - neutral_yaw:+.1f}°, наклон "
@@ -656,6 +709,8 @@ class CalibrationDialog(QDialog):
                     if self.pose_benchmark.maneuver_key == "eyes"
                     else self._tr("Mouth-expression robustness")
                     if self.pose_benchmark.maneuver_key == "mouth"
+                    else self._tr("Head-tilt robustness")
+                    if self.pose_benchmark.maneuver_key == "roll"
                     else self._tr("Head-translation robustness")
                     if self.pose_benchmark.maneuver_key.startswith("translate-")
                     else self._tr("Neutral reference")
@@ -712,6 +767,17 @@ class CalibrationDialog(QDialog):
                 self.intrinsics_session.observations,
                 self.camera_index,
             )
+            # The lens is the same every calibration; the solver's answer is
+            # not. Pool this camera's accepted estimates so a quantity that
+            # scales the whole metric geometry stops moving 26% between
+            # sittings (docs/RESEARCH_LOG.md).
+            pooled = estimate.intrinsics
+            try:
+                self.camera_calibration_store.record_automatic_estimate(estimate.intrinsics)
+                pooled = self.camera_calibration_store.pooled_automatic(estimate.intrinsics)
+            except (OSError, ValueError, KeyError, TypeError):
+                pooled = estimate.intrinsics
+            estimate = replace(estimate, intrinsics=pooled)
             self.tracker.pipeline.set_camera_intrinsics(estimate.intrinsics)
         except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
             self.automatic_intrinsics_estimate = None
@@ -733,9 +799,20 @@ class CalibrationDialog(QDialog):
                 f"split focal {estimate.split_focal_difference_relative:.1%}, "
                 f"principal uncertainty {estimate.principal_point_uncertainty_px:.1f} px, "
                 f"confidence {estimate.confidence:.2f}. "
+                f"{self._pooled_focal_note(estimate.intrinsics)}"
                 f"{self._tr('Lens distortion was not observable from the central face and remains explicitly zero.')}"
             )
         self._continue_after_intrinsics()
+
+    def _pooled_focal_note(self, intrinsics) -> str:
+        """Say when the reported focal length came from more than this sitting."""
+        history = self.camera_calibration_store.automatic_history_length(intrinsics)
+        if history < 3:
+            return ""
+        return (
+            f"{self._tr('Focal length pooled across this camera')}: "
+            f"{history} {self._tr('accepted estimates')}. "
+        )
 
     def _finish_physical_foundation(self) -> None:
         try:
@@ -1635,9 +1712,7 @@ class CalibrationDialog(QDialog):
             candidate_metrics = calculate_validation_metrics(
                 candidate_observations, self.monitor, self.all_samples
             )
-            baseline_score = (
-                baseline_metrics.median_error_px + 0.25 * baseline_metrics.p95_error_px
-            )
+            baseline_score = baseline_metrics.median_error_px + 0.25 * baseline_metrics.p95_error_px
             candidate_score = (
                 candidate_metrics.median_error_px + 0.25 * candidate_metrics.p95_error_px
             )
@@ -1799,6 +1874,8 @@ class CalibrationDialog(QDialog):
             "pose_right_error_px": errors.get("right", math.nan),
             "pose_up_error_px": errors.get("up", math.nan),
             "pose_down_error_px": errors.get("down", math.nan),
+            "pose_tilt_left_error_px": errors.get("tilt-left", math.nan),
+            "pose_tilt_right_error_px": errors.get("tilt-right", math.nan),
             "translation_left_error_px": errors.get("shift-left", math.nan),
             "translation_right_error_px": errors.get("shift-right", math.nan),
             "translation_up_error_px": errors.get("shift-up", math.nan),
@@ -1824,6 +1901,7 @@ class CalibrationDialog(QDialog):
             "mouth_move_error_px": mouth_errors.get("mouth-move", math.nan),
             "mouth_expression_drift_px": mouth_drift,
         }
+        self._measure_personal_face_model()
         self.validation = ValidationSession(
             untouched_final_test_targets(self.monitor),
             settle_seconds=0.60,
@@ -1836,6 +1914,58 @@ class CalibrationDialog(QDialog):
             "Final untouched accuracy test: no result from this pass will tune the model."
         )
         self._show_instruction(self._tr("Final accuracy test"), self._message)
+
+    def _measure_personal_face_model(self) -> None:
+        """Fit this user's rigid solvePnP anchors from the pose stage's frames.
+
+        The measurement is stored but deliberately *not* applied to this
+        session. Changing the anchors changes every head pose, so it changes
+        every gaze normalization crop and every calibration feature derived
+        from one -- and this session's model was fitted under the old anchors.
+        Publishing here would leave the model scoring features it was never
+        trained on, which is exactly the mismatch the benchmark would then
+        report as a regression. It takes effect at the next calibration, which
+        captures its features under the new anchors from the start.
+
+        The pose stage is the right source: it is the only part of the
+        protocol that deliberately swings every axis, and anchors are only
+        separable from pose when the head actually turns. Landmark pixels do
+        not depend on the anchors, so the fit always solves from the canonical
+        mesh regardless of which anchors are currently active.
+        """
+        assert self.pose_benchmark is not None
+        if self._face_model_store is None:
+            return
+        intrinsics = self.tracker.pipeline.camera_intrinsics()
+        if intrinsics is None:
+            return
+        evidence = [
+            frame.sample.head_pose_evidence
+            for frame in (
+                *self.pose_benchmark.training_frames,
+                *self.pose_benchmark.held_out_frames,
+            )
+            if frame.sample.head_pose_evidence is not None
+        ]
+        if not evidence:
+            return
+        width, height = evidence[0].frame_size_px
+        scaled = intrinsics.scaled(int(width), int(height))
+        points = np.asarray([item.landmark_points_px for item in evidence], dtype=np.float64)
+        try:
+            measured = personalize_rigid_anchors(points, scaled.matrix, scaled.distortion)
+        except ValueError:
+            measured = None
+        if measured is None:
+            return
+        self._face_model_store.save(measured)
+        self.personal_face_model = measured
+        self.face_model_note = (
+            self._tr("Your face was measured for head-pose solving.")
+            + f" {self._tr('Landmark fit error')}: "
+            + f"{measured.reprojection_before_px:.2f} -> {measured.reprojection_after_px:.2f} px."
+            + f" {self._tr('Measured for diagnostics only; head-pose solving still uses the standard face.')}"
+        )
 
     def _correct_sample_features(
         self,
@@ -2003,6 +2133,60 @@ class CalibrationDialog(QDialog):
             self.pose_benchmark.training_samples[:] = [
                 frame.sample for frame in self.pose_benchmark.training_frames
             ]
+
+    def _stabilized_holdout_regression_px(self, corrector: RayCorrector) -> float | None:
+        """How much static accuracy the stabilization would cost, per target.
+
+        `_decide_ray_stabilization` judges a candidate only on how much
+        pose-dependent spread it removes from the held-centre motion frames.
+        That says nothing about ordinary static accuracy, which the stage can
+        move because every spatial sample is re-expressed through the
+        corrected ray and the screen mapper is refitted on the result.
+        Replaying that refit here, against the holdout the mapper has not yet
+        consumed, makes the trade visible before it is committed.
+
+        The comparison is *paired*: both models score the same 7-9 targets, so
+        the answer is the median per-target change rather than the difference
+        of two separately summarized scores. On this holdout size that matters
+        -- bootstrapping the recorded sessions puts the 10-90% sampling band
+        of an unpaired median ratio at 0.22 against 0.09 paired, and the P95
+        of nine points moves by a factor of 1.45 on resampling alone, so a
+        5% unpaired P95 tolerance was rejecting good candidates at random
+        (docs/RESEARCH_LOG.md).
+
+        Returns None when there is nothing independent left to measure
+        against, in which case the caller keeps the motion-only decision.
+        """
+        if self.validation is None or self._consumed_validation_samples:
+            return None
+
+        def corrected(sample):
+            features, origin, direction = self._correct_sample_features(
+                sample.features, sample.gaze_origin, sample.gaze_direction, corrector
+            )
+            return replace(sample, features=features, gaze_origin=origin, gaze_direction=direction)
+
+        spatial = [corrected(sample) for sample in self.spatial_samples]
+        holdout = [corrected(sample) for sample in self.validation.geometry_samples]
+        if len(spatial) < 20 or len(holdout) < 15:
+            return None
+        candidates = stabilized_screen_factories()
+        name = (
+            self._selected_model_name if self._selected_model_name in candidates else "ray-affine"
+        )
+        features, targets, weights = stack_training_data(spatial)
+        model = candidates[name]()
+        try:
+            model.fit(features, targets, weights)
+            observations = observations_for_model(holdout, model)
+        except (ValueError, RuntimeError, np.linalg.LinAlgError):
+            return None
+        if len(observations) < 5:
+            return None
+        changes = paired_holdout_error_changes(self.validation.observations, observations)
+        if changes.size < 5:
+            return None
+        return float(np.median(changes))
 
     def _reselect_screen_model_after_ray_update(self) -> None:
         """Select the 2D mapper again after its physical inputs have changed."""
@@ -2217,24 +2401,20 @@ class CalibrationDialog(QDialog):
                     reverse,
                     use_preserved_raw=False,
                 )
-                cross_safe = True
-                for baseline, candidate in (
-                    (baseline_selection, forward_metrics),
-                    (baseline_training, reverse_metrics),
-                ):
-                    baseline_score = baseline[0] + 0.35 * baseline[1] + 0.20 * baseline[2]
-                    candidate_score = candidate[0] + 0.35 * candidate[1] + 0.20 * candidate[2]
-                    cross_safe = cross_safe and (
-                        candidate_score <= baseline_score * (1.0 - self._MODEL_REQUIRED_GAIN)
-                        and candidate[0]
-                        <= baseline[0] * (1.0 + self._MODEL_REGRESSION_TOLERANCE) + 2.0
-                        and candidate[1]
-                        <= baseline[1] * (1.0 + self._MODEL_REGRESSION_TOLERANCE) + 2.0
-                        and candidate[2]
-                        <= baseline[2] * (1.0 + self._MODEL_REGRESSION_TOLERANCE) + 2.0
-                        and candidate[1] <= self._POSE_P95_LIMIT_PX
-                        and candidate[2] <= self._POSE_STAGE_LIMIT_PX
+                cross_safe = all(
+                    stabilization_is_safe(
+                        baseline[:3],
+                        candidate[:3],
+                        required_gain=self._MODEL_REQUIRED_GAIN,
+                        regression_tolerance=self._MODEL_REGRESSION_TOLERANCE,
+                        p95_limit_px=self._POSE_P95_LIMIT_PX,
+                        stage_limit_px=self._POSE_STAGE_LIMIT_PX,
                     )
+                    for baseline, candidate in (
+                        (baseline_selection, forward_metrics),
+                        (baseline_training, reverse_metrics),
+                    )
+                )
                 if cross_safe:
                     score = max(forward_metrics[2], reverse_metrics[2]) + 0.35 * max(
                         forward_metrics[1], reverse_metrics[1]
@@ -2274,6 +2454,21 @@ class CalibrationDialog(QDialog):
                 > max(forward_selection[1], reverse_training[1]) * 1.10
             ):
                 raise ValueError("combined ray correction failed the cross-pass bound")
+            spatial_cost = self._stabilized_holdout_regression_px(combined)
+            if spatial_cost is not None and self._validation_metrics is not None:
+                # A robustness gain may cost a small, bounded amount of static
+                # accuracy, never an unbounded one. The bar has to clear the
+                # holdout's own sampling noise or it rejects at random: the
+                # paired per-target median has a measured 10-90% bootstrap
+                # band of about 0.09 of the baseline median on 7-9 points,
+                # so roughly +-3 px on a typical 35 px holdout. 20%/8 px sits
+                # comfortably outside that while still refusing the
+                # regressions actually observed (a recorded 28 -> 48 px case
+                # is refused by a wide margin). Thin evidence for the exact
+                # value; a parameter to re-measure, not a constant.
+                allowed = max(self._validation_metrics.median_error_px * 0.20, 8.0)
+                if not math.isfinite(spatial_cost) or spatial_cost > allowed:
+                    raise ValueError("ray stabilization regressed the spatial holdout")
             self._apply_ray_corrector_to_captured_data(combined)
             stages: tuple[RayCorrector, ...] = (
                 (self._personal_ray_corrector, combined)
@@ -2504,13 +2699,28 @@ class CalibrationDialog(QDialog):
         )
         baseline_errors = worst_by_key(training_baseline_errors, selection_baseline_errors)
         baseline_drifts = worst_by_key(training_baseline_drifts, selection_baseline_drifts)
+        millimetres_per_pixel = (self.monitor.mm_per_pixel_x + self.monitor.mm_per_pixel_y) / 2.0
+        measured_leak_mm = (
+            max(baseline_errors.values()) * millimetres_per_pixel if baseline_errors else 0.0
+        )
+        if measured_leak_mm < self._POSE_REFINEMENT_MIN_LEAK_MM:
+            self.pose_refinement_accepted = False
+            self.pose_refinement_note = self._tr(
+                "Head movement already moved the gaze point very little, so no correction "
+                "was fitted."
+            )
+            return baseline_errors, baseline_drifts
         if len(session.training_samples) < 20 or len(session.held_out_frames) < 20:
             self.pose_refinement_accepted = False
             self.pose_refinement_note = self._tr(
                 "Head-movement refinement skipped because too few reliable frames were captured."
             )
             return baseline_errors, baseline_drifts
-        if session.yaw_convention_conflict or session.pitch_convention_conflict:
+        if (
+            session.yaw_convention_conflict
+            or session.pitch_convention_conflict
+            or session.roll_convention_conflict
+        ):
             # "left"/"up" infer the sign of a positive excursion from
             # whatever the user did during that specific instruction, since
             # there is no independent way to confirm they moved the
@@ -2532,30 +2742,45 @@ class CalibrationDialog(QDialog):
                 *session.training_samples,
                 *(frame.sample for frame in session.held_out_frames),
             ]
-            directional_candidates = [
-                (
-                    basis_order,
-                    HeadPoseCompensatedCalibrationModel.fit_from_frames(
-                        self._model,
-                        session.training_frames,
-                        np.asarray([session.target.x, session.target.y], dtype=np.float64),
-                        basis_order=basis_order,
-                    ),
-                    HeadPoseCompensatedCalibrationModel.fit_from_frames(
-                        self._model,
-                        session.held_out_frames,
-                        np.asarray([session.target.x, session.target.y], dtype=np.float64),
-                        basis_order=basis_order,
-                    ),
-                )
-                # The correction is an interpolation around a measured
-                # neutral pose. Quadratic terms fit the deliberately extreme
-                # endpoints but the 2026-08-14 numeric replay showed a 90 px
-                # sign-changing overshoot only 4 degrees from neutral. A
-                # piecewise-linear basis is identifiable from two passes and
-                # remains bounded outside their measured range.
-                for basis_order in (1,)
-            ]
+            # 1 is the piecewise-linear basis. 3 adds the three
+            # rotation-by-rotation products on top of it, which the tilt legs
+            # make identifiable and which nothing else can express: those legs
+            # deliberately refuse a tilt taken while the head also turns, so
+            # roll is fitted in isolation while natural head-following mixes
+            # it with yaw. Measured on the two sessions that have a roll leg,
+            # it took the head-following benchmark from 84 to 60 px and from
+            # 76 to 68 px with the still-head number unchanged.
+            #
+            # Order 2, which adds *every* pairwise product plus squares, stays
+            # out: it was worse than either here, and the 2026-08-14 numeric
+            # replay showed its quadratic terms producing a 90 px sign-changing
+            # overshoot only 4 degrees from neutral.
+            directional_candidates = []
+            for basis_order in (1, 3):
+                try:
+                    directional_candidates.append(
+                        (
+                            basis_order,
+                            HeadPoseCompensatedCalibrationModel.fit_from_frames(
+                                self._model,
+                                session.training_frames,
+                                np.asarray([session.target.x, session.target.y], dtype=np.float64),
+                                basis_order=basis_order,
+                            ),
+                            HeadPoseCompensatedCalibrationModel.fit_from_frames(
+                                self._model,
+                                session.held_out_frames,
+                                np.asarray([session.target.x, session.target.y], dtype=np.float64),
+                                basis_order=basis_order,
+                            ),
+                        )
+                    )
+                except (ValueError, np.linalg.LinAlgError):
+                    # Order 3 needs a measured roll axis; a session captured
+                    # before the tilt legs existed simply has one candidate.
+                    continue
+            if not directional_candidates:
+                raise ValueError("no pose correction basis could be fitted")
             assert self.validation is not None
             accepted_candidates = []
             for basis_order, forward_full, reverse_full in directional_candidates:
@@ -2630,13 +2855,42 @@ class CalibrationDialog(QDialog):
                 latest_pass_model,
             ) = min(accepted_candidates, key=lambda item: (item[0], item[1]))
             self.pose_refinement_gain = -negative_gain
-            del selected_basis_order
-            # `latest_pass_model` was fitted only on the later selection pass
-            # and has already passed the reverse test on the earlier training
-            # pass above. Keeping this independently validated, temporally
-            # current model avoids refitting both passes into an untested
-            # interpolation after the cross-validation decision.
-            candidate_model = latest_pass_model
+            # Which gain to use, and whether to correct at all, were decided
+            # entirely cross-pass above: each candidate was fitted on one pass
+            # and scored on the other. With that settled, refitting the
+            # coefficients on both passes is the same "lock the choice on the
+            # holdout, then refit on every labelled point" step
+            # `_reselect_screen_model_after_ray_update` already takes for the
+            # screen model, and it halves the variance of a correction that
+            # otherwise sees only ~150 frames. Measured against the recorded
+            # head-following benchmark runs (docs/RESEARCH_LOG.md), refitting
+            # improved both axes: 81 -> 68 px median with head motion and
+            # 53 -> 48 px on a still head.
+            #
+            # The pose part of the re-check below is then partly in-sample for
+            # this model, which is why the single-pass model, whose reverse
+            # test was fully independent, remains the fallback whenever the
+            # refit fails to reproduce the cross-pass result. The spatial
+            # holdout check stays fully independent either way.
+            try:
+                candidate_model = HeadPoseCompensatedCalibrationModel.fit_from_frames(
+                    self._model,
+                    [*session.training_frames, *session.held_out_frames],
+                    np.asarray([session.target.x, session.target.y], dtype=np.float64),
+                    basis_order=selected_basis_order,
+                ).scaled(self.pose_refinement_gain)
+                refit_errors, refit_drifts = pose_metrics_for_model(
+                    [*session.training_frames, *session.held_out_frames],
+                    candidate_model,
+                    session.target,
+                )
+                if (
+                    max(refit_errors.values()) > cross_max_error * 1.05
+                    or max(refit_drifts.values()) > cross_max_drift * 1.05
+                ):
+                    candidate_model = latest_pass_model
+            except (ValueError, np.linalg.LinAlgError):
+                candidate_model = latest_pass_model
             candidate_observations = observations_for_model(
                 self.validation.geometry_samples, candidate_model
             )
@@ -2687,6 +2941,11 @@ class CalibrationDialog(QDialog):
                 "Head-movement refinement passed bidirectional two-pass validation and was applied."
             )
             + f" {self._tr('Correction strength')}: {self.pose_refinement_gain:.0%}."
+            + (
+                f" {self._tr('Rotation interaction terms were included.')}"
+                if selected_basis_order == 3
+                else ""
+            )
         )
         return candidate_errors, candidate_drifts
 
@@ -2988,4 +3247,7 @@ class CalibrationDialog(QDialog):
             set_ray_corrector = getattr(self.tracker.pipeline, "set_ray_corrector", None)
             if callable(set_ray_corrector):
                 set_ray_corrector(self._original_ray_corrector)
+            set_face_model = getattr(self.tracker.pipeline, "set_personal_face_model", None)
+            if callable(set_face_model):
+                set_face_model(self._original_face_model)
         super().reject()

@@ -6,6 +6,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from eyetracker.compat import write_image
+
 
 def export_heatmap(
     csv_path: Path,
@@ -41,7 +43,5 @@ def export_heatmap(
     colored = cv2.applyColorMap(normalized, cv2.COLORMAP_TURBO)
     alpha = normalized[..., None].astype(np.float32) / 255.0
     canvas = np.uint8(colored.astype(np.float32) * alpha)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    if not cv2.imwrite(str(output_path), canvas):
-        raise OSError(f"could not write heatmap to {output_path}")
+    write_image(output_path, canvas)
     return accepted

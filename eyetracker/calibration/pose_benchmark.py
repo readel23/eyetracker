@@ -43,9 +43,13 @@ class PoseStep:
         pitch_deadband_deg: float = 1.5,
         translation_deadband_mm: float = 5.0,
         depth_deadband_mm: float = 6.0,
+        roll: float = 0.0,
+        neutral_roll: float = 0.0,
+        roll_deadband_deg: float = 1.5,
     ) -> bool:
         yaw -= neutral_yaw
         pitch -= neutral_pitch
+        roll -= neutral_roll
         head_x -= neutral_x
         head_y -= neutral_y
         head_z -= neutral_z
@@ -63,6 +67,21 @@ class PoseStep:
             return -35.0 <= pitch <= -pitch_deadband_deg
         if self.key == "down":
             return pitch_deadband_deg <= pitch <= 35.0
+        # Roll is the one head-motion axis with no leg of its own until now.
+        # It still varied by 4-11 degrees in every recorded session, but only
+        # as a by-product of turning the head, which left it ~0.9 correlated
+        # with yaw and therefore unidentifiable: partialling yaw out of the
+        # benchmark runs gave roll slopes scattered from -36 to +18 px/deg
+        # (docs/RESEARCH_LOG.md). Measuring it on purpose is the only way to
+        # know whether the small median is the truth or an artefact. A tilt
+        # is only a tilt if the head does not turn at the same time, hence
+        # the yaw/pitch guard, which mirrors the translation legs'.
+        if self.key in {"tilt-left", "tilt-right"}:
+            if abs(yaw) > 12.0 or abs(pitch) > 12.0:
+                return False
+            if self.key == "tilt-left":
+                return -30.0 <= roll <= -roll_deadband_deg
+            return roll_deadband_deg <= roll <= 30.0
         # Translation must be collected without a simultaneous head turn.
         # This stage models gaze robustness rather than camera extrinsics, so
         # a modest natural counter-rotation is valid input.  Retain only a
@@ -94,6 +113,15 @@ POSE_STEPS = (
     PoseStep("right", "Keep looking at the target and turn your head slightly right."),
     PoseStep("up", "Keep looking at the target and tilt your head slightly up."),
     PoseStep("down", "Keep looking at the target and tilt your head slightly down."),
+    PoseStep(
+        "tilt-left",
+        "Keep looking at the target and tip your head so your left ear moves toward your shoulder.",
+    ),
+    PoseStep(
+        "tilt-right",
+        "Keep looking at the target and tip your head so your right ear moves toward "
+        "your shoulder.",
+    ),
     PoseStep(
         "shift-left",
         "Keep facing the target and move your whole head left without turning it.",
@@ -229,6 +257,30 @@ POSE_PROTOCOL = (
         "Keep your eyes centered. Slowly tilt up, down, up, then down once more.",
     ),
     _protocol_step(
+        "tilt-left",
+        "training",
+        "roll",
+        "Keep your eyes centered. Slowly tip your head left, right, left, then right once more.",
+    ),
+    _protocol_step(
+        "tilt-right",
+        "training",
+        "roll",
+        "Keep your eyes centered. Slowly tip your head left, right, left, then right once more.",
+    ),
+    _protocol_step(
+        "tilt-left",
+        "selection",
+        "roll",
+        "Keep your eyes centered. Slowly tip your head left, right, left, then right once more.",
+    ),
+    _protocol_step(
+        "tilt-right",
+        "selection",
+        "roll",
+        "Keep your eyes centered. Slowly tip your head left, right, left, then right once more.",
+    ),
+    _protocol_step(
         "shift-left",
         "training",
         "translate-x",
@@ -316,6 +368,8 @@ POSE_DIRECTION_KEYS = (
     "right",
     "up",
     "down",
+    "tilt-left",
+    "tilt-right",
     "shift-left",
     "shift-right",
     "shift-up",
@@ -566,8 +620,25 @@ class PoseRobustnessSession:
         # just this reasoning by analogy -- same caveat as the main session's
         # own doubling.
         settle_seconds: float = 0.50,
-        collect_seconds: float = 0.80,
-        min_samples: int = 8,
+        # Each leg's error is summarized by the median of its accepted frames,
+        # and that median is the noisiest thing in this whole stage. Measured
+        # over the recorded sessions, its scatter follows 175/sqrt(k) px for k
+        # accepted frames, and the correction's own held-out worst-leg error
+        # follows the same law at roughly 570/sqrt(k) px:
+        #
+        #     frames per leg   4     6     8    12   (all, ~12-15)
+        #     held-out worst  294   257   199   151   143  px
+        #
+        # At the previous 8-sample floor a leg carried about 12 frames, so the
+        # correction was being fitted against a target whose own repeat
+        # measurement moved by ~50 px -- comparable to the entire still-head
+        # error. Neither ridge strength nor a physically paired basis closed
+        # that gap (scripts/check_pose_generalization.py,
+        # check_pose_axis_pairing.py); only more evidence per leg does. Tripling
+        # it predicts ~95 px in place of ~143. The cost is roughly 45 seconds
+        # of extra pose stage, which is the honest price of the accuracy.
+        collect_seconds: float = 1.80,
+        min_samples: int = 24,
         min_confidence: float = CALIBRATION_FRAME_MIN_CONFIDENCE,
         prior_center_motion_samples: Sequence[CalibrationSample] = (),
     ) -> None:
@@ -589,7 +660,9 @@ class PoseRobustnessSession:
         self.errors: dict[str, float] = {}
         self.median_points: dict[str, tuple[float, float]] = {}
         self.achieved_pose: dict[str, tuple[float, float]] = {}
+        self.achieved_roll: dict[str, float] = {}
         self.neutral_pose: tuple[float, float] | None = None
+        self.neutral_roll: float | None = None
         self.neutral_translation: tuple[float, float, float] | None = None
         self.neutral_openness: float | None = None
         self.neutral_mouth: NDArray[np.float64] | None = None
@@ -597,7 +670,7 @@ class PoseRobustnessSession:
         self.training_frames: list[PoseCalibrationFrame] = []
         self.held_out_frames: list[PoseCalibrationFrame] = []
         self._points: list[tuple[float, float]] = []
-        self._poses: list[tuple[float, float]] = []
+        self._poses: list[tuple[float, float, float]] = []
         self._translations: list[tuple[float, float, float]] = []
         self._openness: list[float] = []
         self._mouth_states: list[NDArray[np.float64]] = []
@@ -627,18 +700,22 @@ class PoseRobustnessSession:
         # instructed physical direction -- there is no way to tell a
         # correctly-signed backend convention from a user who moved the
         # wrong way during that specific leg. "right"/"down" independently
-        # confirm: their own raw excursion sign must be the *opposite* of
-        # the leg that locked the convention (that's what moving the
-        # opposite instructed direction means). If it instead matches,
-        # both legs measured the same physical direction and the convention
-        # cannot be trusted for this session.
-        self._yaw_convention_confirm_evidence: list[float] = []
-        self._pitch_convention_confirm_evidence: list[float] = []
-        self._last_yaw_confirm_delta: float | None = None
-        self._last_pitch_confirm_delta: float | None = None
-        self.yaw_convention_conflict = False
-        self.pitch_convention_conflict = False
+        # confirm: they must reach a real excursion whose raw sign is the
+        # *opposite* of the leg that locked the convention. Reaching it even
+        # once settles the axis permanently; only a leg that never reaches it
+        # while repeatedly sitting at the locked leg's own extreme means both
+        # legs measured the same physical direction.
+        self._roll_convention = 0.0
+        self._roll_convention_evidence: list[float] = []
+        self._last_roll_convention_delta: float | None = None
+        self._yaw_confirm_expected_seen = False
+        self._pitch_confirm_expected_seen = False
+        self._roll_confirm_expected_seen = False
+        self._yaw_confirm_contradicting_frames = 0
+        self._pitch_confirm_contradicting_frames = 0
+        self._roll_confirm_contradicting_frames = 0
         self._neutral_pose_noise_deg = np.asarray([0.5, 0.5], dtype=np.float64)
+        self._neutral_roll_noise_deg = 0.5
         self._neutral_translation_noise_mm = np.asarray([1.0, 1.0, 1.0], dtype=np.float64)
         self.reused_center_motion_count = self._reuse_center_motion_training(
             prior_center_motion_samples
@@ -762,6 +839,18 @@ class PoseRobustnessSession:
             return 1.0
         neutral_yaw, neutral_pitch = self.neutral_pose or (0.0, 0.0)
         neutral_x, neutral_y, neutral_z = self._neutral_translation_xyz()
+        if self.step.key in {"tilt-left", "tilt-right"}:
+            if not self._poses:
+                return 0.0
+            neutral_roll = self.neutral_roll or 0.0
+            rolls = np.asarray(self._poses, dtype=np.float64)[:, 2]
+            canonical_roll = neutral_roll + (rolls - neutral_roll) * (self._roll_convention or 1.0)
+            reached = (
+                max(0.0, neutral_roll - float(np.min(canonical_roll)))
+                if self.step.key == "tilt-left"
+                else max(0.0, float(np.max(canonical_roll)) - neutral_roll)
+            )
+            return min(1.0, reached / 8.0)
         if self.step.key in {"left", "right", "up", "down"}:
             if not self._poses:
                 return 0.0
@@ -801,25 +890,58 @@ class PoseRobustnessSession:
     def pass_key(self) -> str:
         return self.protocol_step.pass_key
 
-    # A false confirmation-conflict was observed on a real session
-    # (docs/RESEARCH_LOG.md) whose recorded (accepted) "right"/"down" frames
-    # were completely unambiguous end to end -- only explainable by a
-    # candidate frame `accepts()` was about to reject (still transitioning
-    # toward the target amplitude right after the settle window ended, not
-    # there yet) carrying a delta whose sign had not caught up with the
-    # user's actual motion. Gating confirmation evidence on `accepts()`'s own
-    # accept/reject decision was tried and reverted: canonical_yaw/pitch is
-    # itself computed from the (possibly wrong) locked convention, so a
-    # genuine same-direction mistake makes the transformed value fail the
-    # target-amplitude check by construction, making the confirmation check
-    # unreachable for the exact case it exists to catch -- trading a false
-    # positive for silently getting the user stuck on an unsatisfiable step
-    # instead. Requiring more consecutive matching samples (5, vs the lock's
-    # own 3) instead raises the bar enough that a brief run of transitional
-    # frames is unlikely to satisfy it, while sustained genuine confusion
-    # (which would produce many consecutive wrong-signed frames, not just a
-    # handful right at a step transition) still will.
-    _CONFIRM_CONSECUTIVE_SAMPLES = 5
+    @property
+    def yaw_convention_conflict(self) -> bool:
+        """True when "right" never turned opposite to what "left" measured."""
+        return (
+            not self._yaw_confirm_expected_seen
+            and self._yaw_confirm_contradicting_frames >= self._CONFLICT_CONTRADICTING_FRAMES
+        )
+
+    @property
+    def pitch_convention_conflict(self) -> bool:
+        """True when "down" never tilted opposite to what "up" measured."""
+        return (
+            not self._pitch_confirm_expected_seen
+            and self._pitch_confirm_contradicting_frames >= self._CONFLICT_CONTRADICTING_FRAMES
+        )
+
+    @property
+    def roll_convention_conflict(self) -> bool:
+        """True when the second tilt leg never tipped the opposite way."""
+        return (
+            not self._roll_confirm_expected_seen
+            and self._roll_confirm_contradicting_frames >= self._CONFLICT_CONTRADICTING_FRAMES
+        )
+
+    # Counting *consecutive wrong-signed frames* to detect a same-direction
+    # mistake cannot work here, no matter how high the threshold, because
+    # the confirming leg's own instruction asks for an oscillation: "Slowly
+    # turn left, right, left, then right once more" is presented once and
+    # spans both the "left" and the "right" legs. During the "right" leg the
+    # user therefore genuinely passes through -- and dwells at -- the left
+    # extreme, and the leg additionally *starts* with the head still parked
+    # where the previous leg left it (the intra-manoeuvre settle window is
+    # 0.20 s). Both produce long runs of frames carrying the locked leg's own
+    # sign on a completely correct session. Raising the run length from 3 to
+    # 5 samples (0.17 s at 30 Hz) did not fix that; measured sessions kept
+    # flagging a false conflict and thereby silently discarded the entire
+    # head-motion correction, which offline replay shows is worth roughly a
+    # 4x reduction of the worst head-turn error (docs/RESEARCH_LOG.md).
+    #
+    # What actually distinguishes the two cases is whether the confirming leg
+    # ever reaches the opposite excursion at all. A user following the
+    # instruction reaches it within the first seconds; a user who moved the
+    # same physical way twice never does (and cannot complete the leg, since
+    # `accepts()` gates on the canonical sign). So: reaching the expected
+    # excursion once settles the axis permanently, and a conflict is declared
+    # only from sustained evidence that the leg is sitting at the *locked*
+    # leg's extreme without ever having reached the opposite one. The flag is
+    # derived rather than latched, so a late genuine excursion clears it.
+    _CONFLICT_CONTRADICTING_FRAMES = 60
+    # Relief valve for a leg that cannot reach `min_samples`; see `update`.
+    _RELIEF_SECONDS = 12.0
+    _RELIEF_MIN_SAMPLES = 8
 
     def accepts(
         self,
@@ -828,6 +950,7 @@ class PoseRobustnessSession:
         head_x: float = 0.0,
         head_y: float = 0.0,
         head_z: float = 0.0,
+        roll: float = 0.0,
     ) -> bool:
         if self.step.key == "center" and self.neutral_pose is None:
             # A camera below or above the display gives an upright user a
@@ -835,9 +958,11 @@ class PoseRobustnessSession:
             # instead of forcing the user to align with the optical axis.
             return abs(yaw) <= 30.0 and abs(pitch) <= 30.0
         neutral_yaw, neutral_pitch = self.neutral_pose or (0.0, 0.0)
+        neutral_roll = self.neutral_roll or 0.0
         neutral_x, neutral_y, neutral_z = self._neutral_translation_xyz()
         yaw_delta = yaw - neutral_yaw
         pitch_delta = pitch - neutral_pitch
+        roll_delta = roll - neutral_roll
         # The instruction itself supplies the missing semantic observation:
         # during the first "left"/"up" leg, a sufficiently large measured
         # excursion tells us which numeric sign that physical direction has.
@@ -861,25 +986,12 @@ class PoseRobustnessSession:
         if (
             self.step.key == "right"
             and self._yaw_convention != 0.0
-            and not self.yaw_convention_conflict
+            and abs(yaw_delta) >= yaw_detection
         ):
-            if abs(yaw_delta) >= yaw_detection and yaw_delta != self._last_yaw_confirm_delta:
-                self._last_yaw_confirm_delta = yaw_delta
-                self._yaw_convention_confirm_evidence.append(math.copysign(1.0, yaw_delta))
-                self._yaw_convention_confirm_evidence = self._yaw_convention_confirm_evidence[
-                    -self._CONFIRM_CONSECUTIVE_SAMPLES :
-                ]
-                if (
-                    len(self._yaw_convention_confirm_evidence)
-                    == self._CONFIRM_CONSECUTIVE_SAMPLES
-                    and len(set(self._yaw_convention_confirm_evidence)) == 1
-                    and self._yaw_convention_confirm_evidence[-1] == -self._yaw_convention
-                ):
-                    self.yaw_convention_conflict = True
+            if math.copysign(1.0, yaw_delta) == self._yaw_convention:
+                self._yaw_confirm_expected_seen = True
             else:
-                if abs(yaw_delta) < yaw_detection:
-                    self._yaw_convention_confirm_evidence.clear()
-                    self._last_yaw_confirm_delta = None
+                self._yaw_confirm_contradicting_frames += 1
         if self.step.key == "up" and self._pitch_convention == 0.0:
             if (
                 abs(pitch_delta) >= pitch_detection
@@ -900,30 +1012,38 @@ class PoseRobustnessSession:
         if (
             self.step.key == "down"
             and self._pitch_convention != 0.0
-            and not self.pitch_convention_conflict
+            and abs(pitch_delta) >= pitch_detection
         ):
-            if (
-                abs(pitch_delta) >= pitch_detection
-                and pitch_delta != self._last_pitch_confirm_delta
-            ):
-                self._last_pitch_confirm_delta = pitch_delta
-                self._pitch_convention_confirm_evidence.append(math.copysign(1.0, pitch_delta))
-                self._pitch_convention_confirm_evidence = (
-                    self._pitch_convention_confirm_evidence[-self._CONFIRM_CONSECUTIVE_SAMPLES :]
-                )
-                if (
-                    len(self._pitch_convention_confirm_evidence)
-                    == self._CONFIRM_CONSECUTIVE_SAMPLES
-                    and len(set(self._pitch_convention_confirm_evidence)) == 1
-                    and self._pitch_convention_confirm_evidence[-1] == -self._pitch_convention
-                ):
-                    self.pitch_convention_conflict = True
+            if math.copysign(1.0, pitch_delta) == self._pitch_convention:
+                self._pitch_confirm_expected_seen = True
             else:
-                if abs(pitch_delta) < pitch_detection:
-                    self._pitch_convention_confirm_evidence.clear()
-                    self._last_pitch_confirm_delta = None
+                self._pitch_confirm_contradicting_frames += 1
+        roll_detection = max(self._neutral_roll_noise_deg * 4.0, 3.0)
+        if self.step.key == "tilt-left" and self._roll_convention == 0.0:
+            if abs(roll_delta) >= roll_detection and roll_delta != self._last_roll_convention_delta:
+                self._last_roll_convention_delta = roll_delta
+                self._roll_convention_evidence.append(math.copysign(1.0, roll_delta))
+                self._roll_convention_evidence = self._roll_convention_evidence[-3:]
+                if (
+                    len(self._roll_convention_evidence) == 3
+                    and len(set(self._roll_convention_evidence)) == 1
+                ):
+                    self._roll_convention = -self._roll_convention_evidence[-1]
+            elif abs(roll_delta) < roll_detection:
+                self._roll_convention_evidence.clear()
+                self._last_roll_convention_delta = None
+        if (
+            self.step.key == "tilt-right"
+            and self._roll_convention != 0.0
+            and abs(roll_delta) >= roll_detection
+        ):
+            if math.copysign(1.0, roll_delta) == self._roll_convention:
+                self._roll_confirm_expected_seen = True
+            else:
+                self._roll_confirm_contradicting_frames += 1
         canonical_yaw = neutral_yaw + yaw_delta * (self._yaw_convention or 1.0)
         canonical_pitch = neutral_pitch + pitch_delta * (self._pitch_convention or 1.0)
+        canonical_roll = neutral_roll + roll_delta * (self._roll_convention or 1.0)
         scaled_head_x = neutral_x + (head_x - neutral_x) * self._translation_scale
         scaled_head_y = neutral_y + (head_y - neutral_y) * self._translation_scale
         scaled_head_z = neutral_z + (head_z - neutral_z) * self._translation_scale
@@ -948,6 +1068,9 @@ class PoseRobustnessSession:
             float(pose_deadband[1]),
             translation_deadband,
             depth_deadband,
+            canonical_roll,
+            neutral_roll,
+            max(self._neutral_roll_noise_deg * 3.0, 1.5),
         )
 
     def accepts_result(self, result: VisionResult) -> bool:
@@ -957,6 +1080,7 @@ class PoseRobustnessSession:
             result.head_pose.tx,
             result.head_pose.ty,
             result.head_pose.tz,
+            result.head_pose.roll,
         ):
             return False
         if self.step.key != "eyes-wide":
@@ -1034,7 +1158,9 @@ class PoseRobustnessSession:
                 # Pose drift belongs to the calibration model, not to the
                 # temporal filter's residual motion from the previous stage.
                 self._points.append((point.corrected_x, point.corrected_y))
-                self._poses.append((result.head_pose.yaw, result.head_pose.pitch))
+                self._poses.append(
+                    (result.head_pose.yaw, result.head_pose.pitch, result.head_pose.roll)
+                )
                 self._translations.append(
                     (result.head_pose.tx, result.head_pose.ty, result.head_pose.tz)
                 )
@@ -1083,7 +1209,20 @@ class PoseRobustnessSession:
             else:
                 self._last_capture_status = rejection
         elapsed = current_time - self._phase_started
-        if (
+        # Tripling `min_samples` to steady each leg's median also triples the
+        # exposure to a leg that simply cannot reach it -- a user whose frames
+        # are being rejected for confidence or blink has no way out, since
+        # nothing else ends a leg. Past this relief window a leg that has
+        # covered its full motion extent and gathered the old eight-sample
+        # floor is accepted rather than leaving the user stuck; its median is
+        # noisier, and the cross-pass gates that consume it already refuse a
+        # correction built on evidence that does not reproduce.
+        relieved = (
+            elapsed >= self._RELIEF_SECONDS
+            and len(self._points) >= self._RELIEF_MIN_SAMPLES
+            and self._motion_extent_fraction() >= 1.0
+        )
+        if relieved or (
             elapsed >= self.collect_seconds
             and len(self._points) >= self.min_samples
             and self._motion_extent_fraction() >= 1.0
@@ -1095,14 +1234,18 @@ class PoseRobustnessSession:
             )
             pose_median = np.median(np.asarray(self._poses), axis=0)
             self.achieved_pose[self.step.key] = (float(pose_median[0]), float(pose_median[1]))
+            self.achieved_roll[self.step.key] = float(pose_median[2])
             held_out_pass = self.pass_key == "selection"
             if self.step.key == "center" and not held_out_pass:
                 self.neutral_pose = (float(pose_median[0]), float(pose_median[1]))
+                self.neutral_roll = float(pose_median[2])
                 pose_values = np.asarray(self._poses, dtype=np.float64)
-                self._neutral_pose_noise_deg = np.maximum(
+                noise = np.maximum(
                     np.median(np.abs(pose_values - pose_median), axis=0) * 1.4826,
                     0.25,
                 )
+                self._neutral_pose_noise_deg = noise[:2]
+                self._neutral_roll_noise_deg = float(noise[2])
                 translation_values = np.asarray(self._translations, dtype=np.float64)
                 translation_median = np.median(translation_values, axis=0)
                 self.neutral_translation = (

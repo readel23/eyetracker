@@ -303,6 +303,36 @@ def observations_for_model(
     return observations
 
 
+def paired_holdout_error_changes(
+    baseline: list[ValidationObservation], candidate: list[ValidationObservation]
+) -> np.ndarray:
+    """Per-target error change, in pixels, between two models on one holdout.
+
+    Comparing two independently summarized holdout scores wastes most of the
+    information a 7-9 point holdout carries, because target-to-target
+    difficulty dominates both summaries and then cancels only by luck.
+    Measured by bootstrap over the recorded sessions, the 10-90% sampling
+    band of an unpaired median ratio is 0.22, against 0.09 for the paired
+    per-target difference -- the same points, roughly 2.4x the sensitivity
+    (docs/RESEARCH_LOG.md).
+
+    Positive values mean the candidate is worse at that target. Targets that
+    only one model scored are dropped, since they carry no comparison.
+    """
+
+    def by_target(observations: list[ValidationObservation]) -> dict[tuple[float, float], float]:
+        return {
+            (round(item.target.x, 3), round(item.target.y, 3)): math.hypot(
+                item.predicted_x - item.target.x, item.predicted_y - item.target.y
+            )
+            for item in observations
+        }
+
+    first, second = by_target(baseline), by_target(candidate)
+    shared = sorted(set(first) & set(second))
+    return np.asarray([second[key] - first[key] for key in shared], dtype=np.float64)
+
+
 def calculate_validation_metrics(
     observations: list[ValidationObservation],
     monitor: MonitorGeometry,

@@ -1,21 +1,87 @@
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("OPENGAZE_LANGUAGE", "en")
 
 import numpy as np
+import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QScrollArea
 
+from eyetracker.calibration.benchmark import BenchmarkMetrics
+from eyetracker.calibration.benchmark_refinement import should_accept_refinement_confirmation
+from eyetracker.calibration.features import FEATURE_NAMES
+from eyetracker.calibration.points import CalibrationTarget
+from eyetracker.calibration.validation import GeometryValidationSample
 from eyetracker.camera.calibration import CameraIntrinsics
 from eyetracker.camera.camera_manager import CameraManager
 from eyetracker.config import AppConfig
+from eyetracker.recording.benchmark_history import BenchmarkHistoryStore
 from eyetracker.screen.geometry import MonitorGeometry
 from eyetracker.ui.main_window import MainWindow
+
+
+class _ConstantModel:
+    """Predicts every target with the same fixed offset, so error is known."""
+
+    def __init__(self, offset: float) -> None:
+        self.offset = offset
+
+    @property
+    def is_fitted(self) -> bool:
+        return True
+
+    def predict(self, features: np.ndarray) -> np.ndarray:
+        values = np.asarray(features, dtype=np.float64)
+        single = values.ndim == 1
+        if single:
+            values = values[None, :]
+        points = values[:, [0, 1]] + np.asarray([self.offset, 0.0])
+        return points[0] if single else points
+
+    def to_dict(self) -> dict[str, object]:
+        return {"type": "constant-test-model"}
+
+
+def _benchmark_samples(monitor: MonitorGeometry) -> list[GeometryValidationSample]:
+    samples = []
+    for index, (x, y) in enumerate(
+        (float(x), float(y)) for y in (200.0, 720.0, 1240.0) for x in (300.0, 1280.0, 2260.0)
+    ):
+        for _ in range(4):
+            features = np.zeros(len(FEATURE_NAMES), dtype=np.float64)
+            features[0], features[1] = x, y
+            features[FEATURE_NAMES.index("head_yaw")] = (index % 5 - 2) * 4.0
+            features[FEATURE_NAMES.index("head_pitch")] = (index % 3 - 1) * 2.0
+            samples.append(
+                GeometryValidationSample(
+                    CalibrationTarget(x, y, f"benchmark-confirmation-{index}"),
+                    features,
+                    np.zeros(3, dtype=np.float64),
+                    np.asarray([0.0, 0.0, -1.0]),
+                    1.0,
+                    700.0,
+                )
+            )
+    return samples
+
+
+def _benchmark_metrics(median: float, p95: float | None = None) -> BenchmarkMetrics:
+    return BenchmarkMetrics(
+        mean_error_px=median,
+        median_error_px=median,
+        p90_error_px=median,
+        p95_error_px=median if p95 is None else p95,
+        mean_error_mm=0.0,
+        mean_angular_error_deg=0.0,
+        point_count=9,
+    )
 
 
 def test_diagnostics_remain_scrollable_at_minimum_window_size() -> None:
@@ -184,7 +250,12 @@ def test_saved_validated_measured_geometry_restores_derived_scale_and_bias(monke
     window = MainWindow(AppConfig())
     window.automatic_geometry.setChecked(False)
     window.camera_placement.setCurrentIndex(window.camera_placement.findData("bottom-center"))
+    # Stated here rather than inherited: these controls start from saved
+    # settings, so a test that leaves them alone is asserting something about
+    # the machine. A 33.6 cm screen with a 10 mm gap puts the anchor at 178 mm.
+    window.monitor_height.setValue(33.6)
     window.camera_gap.setValue(10.0)
+    window.camera_offset_z.setValue(12.5)
     saved = SimpleNamespace(
         offset_mm=np.asarray([0.0, 178.0, 12.5]),
         camera_rotation_deg=np.asarray([-4.1, 13.2, -4.3]),
@@ -286,3 +357,58 @@ def test_3d_geometry_scene_opens_without_camera(monkeypatch) -> None:
     window._geometry_scene_dialog.close()
     window.close()
     app.processEvents()
+
+
+def test_rejected_candidate_leaves_the_kept_model_scored_on_the_same_frames(
+    tmp_path: Path,
+) -> None:
+    """The shifted run is the only one where the head moves.
+
+    Measured across the recorded pairs, the standard run holds the head
+    under 1 degree of yaw while the shifted confirmation covers 12-27
+    (docs/RESEARCH_LOG.md). When the temporary refinement it exists to judge
+    is rejected, that run has measured a model nobody keeps -- and the
+    shipped model is left with no head-motion number at all. The frames are
+    already captured, so re-scoring costs nothing.
+    """
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    window.benchmark_history = BenchmarkHistoryStore(tmp_path / "history.jsonl")
+    monitor = MonitorGeometry(2560, 1440, 598.0, 336.0, np.asarray([0.0, 168.0, 12.5]))
+    restored = _ConstantModel(offset=12.0)
+    samples = _benchmark_samples(monitor)
+
+    scored = window._score_model_on_samples(restored, samples, monitor)
+    assert scored is not None
+    note = window._record_retained_model_score(restored, monitor, scored, _benchmark_metrics(90.0))
+
+    assert "The model you keep" in note
+    assert "the candidate scored 90.0" in note
+    records = [json.loads(line) for line in (tmp_path / "history.jsonl").read_text().splitlines()]
+    assert [record["target_variant"] for record in records] == ["confirmation-restored"]
+    assert records[0]["metrics"]["median_error_px"] == pytest.approx(12.0, abs=0.5)
+    window.close()
+    app.processEvents()
+
+
+def test_confirmation_gate_compares_both_models_on_the_same_frames() -> None:
+    """The two runs of a pair are not the same measurement.
+
+    Across the recorded pairs the standard grid holds the head under 1 degree
+    of yaw while the shifted confirmation covers 12-27, which alone lifts P95
+    from 70-133 px to 140-378 px. Judging the candidate's moving-head P95
+    against the standard run's still-head P95 fires the tail clause on the
+    head moving, and rejected four of nine recorded candidates that the
+    same-frames baseline accepts -- one of them scoring 54/143 px where the
+    retained model scored 83/170 px on those very frames.
+    """
+    candidate = _benchmark_metrics(53.8, p95=143.3)
+    still_head_baseline = _benchmark_metrics(44.1, p95=97.3)
+    same_frames_baseline = _benchmark_metrics(82.9, p95=169.9)
+
+    wrong, wrong_reason = should_accept_refinement_confirmation(still_head_baseline, candidate)
+    right, _ = should_accept_refinement_confirmation(same_frames_baseline, candidate)
+
+    assert not wrong
+    assert wrong_reason == "shifted confirmation P95 regressed"
+    assert right

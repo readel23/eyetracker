@@ -197,3 +197,71 @@ def test_calibration_refits_after_five_view_rejections(monkeypatch) -> None:
     assert solve_sizes == [14, 13, 12, 11, 10, 9]
     assert calibrated.rejected_image_count == 5
     assert calibrated.image_count == len(calibrated.per_view_errors) == 9
+
+
+def _automatic(fx: float, camera_index: int = 0) -> CameraIntrinsics:
+    matrix = np.asarray(
+        [[fx, 0.0, 640.0], [0.0, fx / 1.05, 360.0], [0.0, 0.0, 1.0]], dtype=np.float64
+    )
+    return CameraIntrinsics(
+        matrix=matrix,
+        distortion=np.zeros(5, dtype=np.float64),
+        rms_error=1.0,
+        image_count=30,
+        calibration_width=1280,
+        calibration_height=720,
+        camera_index=camera_index,
+    )
+
+
+def test_focal_length_is_pooled_across_calibrations_of_one_camera(tmp_path: Path) -> None:
+    """A lens does not change; the solver's answer for it does.
+
+    Over 24 recorded sessions of one fixed camera the automatic estimate
+    spanned 1375-1790 px, a 26% spread that scales the whole metric geometry.
+    Reprojecting each session's own observations with the median from the
+    other sessions costs 2.1% more error than its own fit
+    (docs/RESEARCH_LOG.md), so the spread is noise worth averaging away.
+    """
+    store = CameraCalibrationStore(tmp_path / "cameras.json")
+    for focal in (1375.0, 1610.0, 1783.0, 1506.0, 1657.0):
+        store.record_automatic_estimate(_automatic(focal))
+    fresh = _automatic(1783.0)
+
+    pooled = store.pooled_automatic(fresh)
+
+    assert pooled.matrix[0, 0] == pytest.approx(1610.0)
+    # Only the overall scale is pooled: the fx/fy ratio is stable across
+    # sessions and carries a per-user face-shape effect that belongs here.
+    assert pooled.matrix[0, 0] / pooled.matrix[1, 1] == pytest.approx(
+        fresh.matrix[0, 0] / fresh.matrix[1, 1]
+    )
+    assert pooled.matrix[0, 2] == pytest.approx(fresh.matrix[0, 2])
+
+
+def test_pooling_waits_for_enough_history_and_stays_per_camera(tmp_path: Path) -> None:
+    store = CameraCalibrationStore(tmp_path / "cameras.json")
+    fresh = _automatic(1783.0)
+
+    assert store.pooled_automatic(fresh).matrix[0, 0] == pytest.approx(1783.0)
+
+    for focal in (1400.0, 1450.0):
+        store.record_automatic_estimate(_automatic(focal))
+    assert store.pooled_automatic(fresh).matrix[0, 0] == pytest.approx(1783.0)
+
+    store.record_automatic_estimate(_automatic(1500.0))
+    assert store.pooled_automatic(fresh).matrix[0, 0] == pytest.approx(1450.0)
+    # Another camera's history must not pool into this one.
+    assert store.pooled_automatic(_automatic(1783.0, camera_index=1)).matrix[0, 0] == pytest.approx(
+        1783.0
+    )
+
+
+def test_pooled_history_is_short_enough_to_follow_a_changed_lens(tmp_path: Path) -> None:
+    store = CameraCalibrationStore(tmp_path / "cameras.json")
+    for _ in range(9):
+        store.record_automatic_estimate(_automatic(1600.0))
+    for _ in range(5):
+        store.record_automatic_estimate(_automatic(900.0))
+
+    assert store.pooled_automatic(_automatic(900.0)).matrix[0, 0] == pytest.approx(900.0)

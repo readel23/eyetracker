@@ -47,6 +47,8 @@ def test_pose_steps_require_actual_pose_change() -> None:
         right,
         up,
         down,
+        tilt_left,
+        tilt_right,
         shift_left,
         shift_right,
         shift_up,
@@ -87,6 +89,16 @@ def test_pose_steps_require_actual_pose_change() -> None:
     assert not near.accepts(0.0, 0.0, head_z=595.0, neutral_z=600.0)
     assert shift_left.accepts(-10.0, 0.0, head_x=-25.0)
     assert not shift_left.accepts(-18.0, 0.0, head_x=-25.0)
+    assert tilt_left.accepts(0.0, 0.0, roll=-8.0)
+    assert tilt_right.accepts(0.0, 0.0, roll=8.0)
+    assert not tilt_left.accepts(0.0, 0.0, roll=8.0)
+    assert not tilt_right.accepts(0.0, 0.0, roll=-8.0)
+    assert not tilt_left.accepts(0.0, 0.0, roll=-1.0)
+    # A tilt taken while also turning the head measures the two axes at once
+    # and cannot separate them, which is exactly what the roll leg exists to
+    # avoid.
+    assert not tilt_left.accepts(20.0, 0.0, roll=-8.0)
+    assert not tilt_right.accepts(0.0, 20.0, roll=8.0)
 
 
 def test_pose_steps_use_comfortable_neutral_for_bottom_camera() -> None:
@@ -307,7 +319,7 @@ def test_pose_tilt_learns_mirrored_pitch_convention_from_instructed_up() -> None
 
 
 def test_pose_tilt_flags_conflict_when_down_moves_the_same_way_as_up() -> None:
-    """"up" locks its sign convention trusting that the user actually tilted
+    """ "up" locks its sign convention trusting that the user actually tilted
     up; there is no way to tell a mirrored backend from a user who tilted
     down instead during that specific instruction. "down" cross-checks: its
     own excursion must be the opposite sign of whatever "up" measured. If
@@ -333,16 +345,11 @@ def test_pose_tilt_flags_conflict_when_down_moves_the_same_way_as_up() -> None:
     session.step_index = next(
         index for index, step in enumerate(session.steps) if step.pose.key == "down"
     )
-    # Same sign, same direction as "up" measured -- the user did not tilt
-    # the opposite way this time. 5 consecutive matches
-    # (_CONFIRM_CONSECUTIVE_SAMPLES), not 3: a real session showed 3 was low
-    # enough for a brief run of post-settle transitional frames to trip a
-    # false conflict on otherwise-unambiguous data (docs/RESEARCH_LOG.md).
-    session.accepts(2.0, 8.0)
-    session.accepts(2.0, 8.1)
-    session.accepts(2.0, 7.9)
-    session.accepts(2.0, 8.2)
-    session.accepts(2.0, 7.8)
+    # Same sign, same direction as "up" measured, sustained for the whole
+    # leg and never once reaching the opposite excursion -- the user did not
+    # tilt the opposite way this time.
+    for _ in range(PoseRobustnessSession._CONFLICT_CONTRADICTING_FRAMES):
+        session.accepts(2.0, 8.0)
 
     assert session.pitch_convention_conflict
 
@@ -363,13 +370,71 @@ def test_pose_turn_flags_conflict_when_right_moves_the_same_way_as_left() -> Non
     session.step_index = next(
         index for index, step in enumerate(session.steps) if step.pose.key == "right"
     )
-    session.accepts(12.0, -1.0)
-    session.accepts(12.1, -1.0)
-    session.accepts(11.9, -1.0)
-    session.accepts(12.2, -1.0)
-    session.accepts(11.8, -1.0)
+    for _ in range(PoseRobustnessSession._CONFLICT_CONTRADICTING_FRAMES):
+        session.accepts(12.0, -1.0)
 
     assert session.yaw_convention_conflict
+
+
+def test_confirming_leg_that_reaches_the_opposite_turn_never_conflicts() -> None:
+    """The instruction spanning both yaw legs asks for an oscillation.
+
+    "Slowly turn left, right, left, then right once more" is shown once and
+    covers the "left" and "right" legs together, and the intra-manoeuvre
+    settle window is only 0.20 s. So the "right" leg genuinely begins with
+    the head still parked left and genuinely returns left mid-leg. Neither
+    may be read as the user having moved the same physical way twice: a leg
+    that does reach the opposite turn has confirmed the convention, however
+    many locked-side frames surround it.
+    """
+    session = PoseRobustnessSession(MonitorGeometry.from_config(ScreenConfig()), settle_seconds=0.0)
+    session.neutral_pose = (2.0, -1.0)
+    session.neutral_translation = (0.0, 0.0, 600.0)
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "left"
+    )
+    for yaw in (12.0, 12.1, 11.9):
+        session.accepts(yaw, -1.0)
+    assert session._yaw_convention == -1.0
+
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "right"
+    )
+    # Still parked at the left extreme right after the 0.20 s settle window.
+    for _ in range(20):
+        session.accepts(12.0, -1.0)
+    # Reaches the instructed right turn.
+    for _ in range(10):
+        session.accepts(-8.0, -1.0)
+    # Swings back left again, as the same instruction asked.
+    for _ in range(3 * PoseRobustnessSession._CONFLICT_CONTRADICTING_FRAMES):
+        session.accepts(12.0, -1.0)
+
+    assert not session.yaw_convention_conflict
+
+
+def test_confirming_tilt_that_reaches_the_opposite_direction_never_conflicts() -> None:
+    session = PoseRobustnessSession(MonitorGeometry.from_config(ScreenConfig()), settle_seconds=0.0)
+    session.neutral_pose = (2.0, -1.0)
+    session.neutral_translation = (0.0, 0.0, 600.0)
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "up"
+    )
+    for pitch in (8.0, 8.1, 7.9):
+        session.accepts(2.0, pitch)
+    assert session._pitch_convention == -1.0
+
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "down"
+    )
+    for _ in range(20):
+        session.accepts(2.0, 8.0)
+    for _ in range(10):
+        session.accepts(2.0, -10.0)
+    for _ in range(3 * PoseRobustnessSession._CONFLICT_CONTRADICTING_FRAMES):
+        session.accepts(2.0, 8.0)
+
+    assert not session.pitch_convention_conflict
 
 
 def test_pose_turn_reports_exact_reason_when_a_frame_is_rejected() -> None:
@@ -499,25 +564,27 @@ def test_expression_refinement_requires_wide_eye_gain_without_spatial_regression
 def test_pose_session_splits_training_and_held_out_frames() -> None:
     session = PoseRobustnessSession(MonitorGeometry.from_config(ScreenConfig()))
     poses = {
-        "center": (0.0, 0.0, 0.0, 0.0, 600.0, 0.20),
-        "eyes-wide": (0.0, 0.0, 0.0, 0.0, 600.0, 0.30),
-        "mouth-move": (0.0, 0.0, 0.0, 0.0, 600.0, 0.20),
-        "left": (-10.0, 0.0, 0.0, 0.0, 600.0, 0.20),
-        "right": (10.0, 0.0, 0.0, 0.0, 600.0, 0.20),
-        "up": (0.0, -8.0, 0.0, 0.0, 600.0, 0.20),
-        "down": (0.0, 8.0, 0.0, 0.0, 600.0, 0.20),
-        "shift-left": (0.0, 0.0, -25.0, 0.0, 600.0, 0.20),
-        "shift-right": (0.0, 0.0, 25.0, 0.0, 600.0, 0.20),
-        "shift-up": (0.0, 0.0, 0.0, -20.0, 600.0, 0.20),
-        "shift-down": (0.0, 0.0, 0.0, 20.0, 600.0, 0.20),
-        "near": (0.0, 0.0, 0.0, 0.0, 575.0, 0.20),
-        "far": (0.0, 0.0, 0.0, 0.0, 625.0, 0.20),
+        "center": (0.0, 0.0, 0.0, 0.0, 600.0, 0.20, 0.0),
+        "eyes-wide": (0.0, 0.0, 0.0, 0.0, 600.0, 0.30, 0.0),
+        "mouth-move": (0.0, 0.0, 0.0, 0.0, 600.0, 0.20, 0.0),
+        "left": (-10.0, 0.0, 0.0, 0.0, 600.0, 0.20, 0.0),
+        "right": (10.0, 0.0, 0.0, 0.0, 600.0, 0.20, 0.0),
+        "up": (0.0, -8.0, 0.0, 0.0, 600.0, 0.20, 0.0),
+        "down": (0.0, 8.0, 0.0, 0.0, 600.0, 0.20, 0.0),
+        "tilt-left": (0.0, 0.0, 0.0, 0.0, 600.0, 0.20, -8.0),
+        "tilt-right": (0.0, 0.0, 0.0, 0.0, 600.0, 0.20, 8.0),
+        "shift-left": (0.0, 0.0, -25.0, 0.0, 600.0, 0.20, 0.0),
+        "shift-right": (0.0, 0.0, 25.0, 0.0, 600.0, 0.20, 0.0),
+        "shift-up": (0.0, 0.0, 0.0, -20.0, 600.0, 0.20, 0.0),
+        "shift-down": (0.0, 0.0, 0.0, 20.0, 600.0, 0.20, 0.0),
+        "near": (0.0, 0.0, 0.0, 0.0, 575.0, 0.20, 0.0),
+        "far": (0.0, 0.0, 0.0, 0.0, 625.0, 0.20, 0.0),
     }
     sequence = 0
     now = session._phase_started
     while not session.complete:
         step_key = session.step.key
-        yaw, pitch, head_x, head_y, head_z, openness = poses[step_key]
+        yaw, pitch, head_x, head_y, head_z, openness, roll = poses[step_key]
         now += 1.0
         session.update(None, now=now)
         # More ticks than min_samples, spanning comfortably past
@@ -541,6 +608,7 @@ def test_pose_session_splits_training_and_held_out_frames() -> None:
                 head_pose=HeadPose(
                     yaw=yaw,
                     pitch=pitch,
+                    roll=roll,
                     tx=head_x,
                     ty=head_y,
                     tz=head_z,
@@ -570,6 +638,8 @@ def test_pose_session_splits_training_and_held_out_frames() -> None:
         "right",
         "up",
         "down",
+        "tilt-left",
+        "tilt-right",
         "shift-left",
         "shift-right",
         "shift-up",
@@ -583,6 +653,8 @@ def test_pose_session_splits_training_and_held_out_frames() -> None:
         "right",
         "up",
         "down",
+        "tilt-left",
+        "tilt-right",
         "shift-left",
         "shift-right",
         "shift-up",
@@ -940,3 +1012,292 @@ def test_camera_aim_uses_metric_eye_origin_and_physical_bottom_anchor() -> None:
     assert estimate.rotation_deg[1] == pytest.approx(15.0, abs=2.0)
     assert eye_monitor[0] == pytest.approx(0.0, abs=2.0)
     assert eye_monitor[1] == pytest.approx(0.0, abs=2.0)
+
+
+def test_depth_aware_pose_compensation_round_trips_through_a_saved_profile() -> None:
+    """The five-state variant is what a real session with near/far produces.
+
+    An earlier test covers the four-state (rotation + face-centre) form. Once
+    the depth legs are present the model gains a fifth state and an 11-row
+    coefficient block, which is the shape a live profile now actually stores,
+    so its serialization needs its own cover.
+    """
+    targets = np.asarray(
+        [(x, y) for y in (144.0, 720.0, 1296.0) for x in (256.0, 1280.0, 2304.0)],
+        dtype=np.float64,
+    )
+    features = np.asarray([_pose_feature(x, y) for x, y in targets for _ in range(3)])
+    base = RobustGazeCalibrationModel("neural", local_correction=False)
+    base.fit(features, np.repeat(targets, 3, axis=0))
+    specs = (
+        ("center", 0.0, 0.0, 0.0, 0.0, 0.0),
+        ("left", -12.0, 0.0, 0.0, 0.0, 0.0),
+        ("right", 12.0, 0.0, 0.0, 0.0, 0.0),
+        ("up", 0.0, -9.0, 0.0, 0.0, 0.0),
+        ("down", 0.0, 9.0, 0.0, 0.0, 0.0),
+        ("shift-left", 0.0, 0.0, -30.0, 0.0, 0.0),
+        ("shift-right", 0.0, 0.0, 30.0, 0.0, 0.0),
+        ("shift-up", 0.0, 0.0, 0.0, -24.0, 0.0),
+        ("shift-down", 0.0, 0.0, 0.0, 24.0, 0.0),
+        ("near", 0.0, 0.0, 0.0, 0.0, -45.0),
+        ("far", 0.0, 0.0, 0.0, 0.0, 45.0),
+    )
+    frames = []
+    for step, yaw, pitch, head_x, head_y, depth in specs:
+        for jitter in (-0.20, -0.08, 0.08, 0.20):
+            frame = _pose_frame(
+                step, yaw + jitter, pitch - jitter * 0.25, head_x=head_x, head_y=head_y
+            )
+            features = frame.sample.features.copy()
+            features[FEATURE_NAMES.index("head_z")] = 600.0 + depth
+            features[FEATURE_NAMES.index("gaze_pitch")] += depth * 0.05
+            frames.append(PoseCalibrationFrame(step, replace(frame.sample, features=features)))
+
+    candidate = HeadPoseCompensatedCalibrationModel.fit_from_frames(
+        base, frames, np.asarray([1280.0, 720.0], dtype=np.float64), basis_order=1
+    )
+
+    assert candidate.neutral_pose.shape == (5,)
+    assert candidate.coefficients.shape == (11, 2)
+    every_feature = np.asarray([frame.sample.features for frame in frames])
+    restored = calibration_model_from_dict(candidate.to_dict())
+    assert restored.predict(every_feature) == pytest.approx(candidate.predict(every_feature))
+
+
+def test_roll_becomes_a_modelled_axis_once_the_tilt_legs_are_present() -> None:
+    """Roll was the one axis with no leg, and no state in this model.
+
+    It still varied by 4-11 degrees in every recorded session, but only as a
+    by-product of turning the head, leaving it about 0.9 correlated with yaw
+    and therefore unidentifiable -- partialling yaw out of the benchmark runs
+    gave roll slopes scattered from -36 to +18 px/deg (docs/RESEARCH_LOG.md).
+    With its own leg it becomes a sixth state, and the state vector stays a
+    prefix so older profiles keep deserializing.
+    """
+    targets = np.asarray(
+        [(x, y) for y in (144.0, 720.0, 1296.0) for x in (256.0, 1280.0, 2304.0)],
+        dtype=np.float64,
+    )
+    features = np.asarray([_pose_feature(x, y) for x, y in targets for _ in range(3)])
+    base = RobustGazeCalibrationModel("neural", local_correction=False)
+    base.fit(features, np.repeat(targets, 3, axis=0))
+    specs = (
+        ("center", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        ("left", -12.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        ("right", 12.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        ("up", 0.0, -9.0, 0.0, 0.0, 0.0, 0.0),
+        ("down", 0.0, 9.0, 0.0, 0.0, 0.0, 0.0),
+        ("tilt-left", 0.0, 0.0, -10.0, 0.0, 0.0, 0.0),
+        ("tilt-right", 0.0, 0.0, 10.0, 0.0, 0.0, 0.0),
+        ("shift-left", 0.0, 0.0, 0.0, -30.0, 0.0, 0.0),
+        ("shift-right", 0.0, 0.0, 0.0, 30.0, 0.0, 0.0),
+        ("shift-up", 0.0, 0.0, 0.0, 0.0, -24.0, 0.0),
+        ("shift-down", 0.0, 0.0, 0.0, 0.0, 24.0, 0.0),
+        ("near", 0.0, 0.0, 0.0, 0.0, 0.0, -45.0),
+        ("far", 0.0, 0.0, 0.0, 0.0, 0.0, 45.0),
+    )
+    frames = []
+    for step, yaw, pitch, roll, head_x, head_y, depth in specs:
+        for jitter in (-0.20, -0.08, 0.08, 0.20):
+            frame = _pose_frame(
+                step, yaw + jitter, pitch - jitter * 0.25, roll, head_x=head_x, head_y=head_y
+            )
+            values = frame.sample.features.copy()
+            values[FEATURE_NAMES.index("head_z")] = 600.0 + depth
+            # A roll-only leak: nothing else in the state moves on these legs.
+            values[FEATURE_NAMES.index("gaze_yaw")] += roll * 0.30
+            frames.append(PoseCalibrationFrame(step, replace(frame.sample, features=values)))
+
+    target = CalibrationTarget(1280.0, 720.0, "pose-center")
+    candidate = HeadPoseCompensatedCalibrationModel.fit_from_frames(
+        base, frames, np.asarray([target.x, target.y], dtype=np.float64), basis_order=1
+    )
+
+    assert candidate.neutral_pose.shape == (6,)
+    assert candidate.coefficients.shape == (13, 2)
+    _, baseline_drifts = pose_metrics_for_model(frames, base, target)
+    _, candidate_drifts = pose_metrics_for_model(frames, candidate, target)
+    assert max(baseline_drifts[key] for key in ("tilt-left", "tilt-right")) > 80.0
+    assert max(candidate_drifts[key] for key in ("tilt-left", "tilt-right")) < 25.0
+    neutral = _pose_feature(1280.0, 720.0)
+    neutral[FEATURE_NAMES.index("head_z")] = 600.0
+    assert candidate.predict(neutral) == pytest.approx(base.predict(neutral))
+    every = np.asarray([frame.sample.features for frame in frames])
+    restored = calibration_model_from_dict(candidate.to_dict())
+    assert restored.predict(every) == pytest.approx(candidate.predict(every))
+
+
+def test_tilt_confirmation_flags_a_conflict_only_when_the_second_leg_never_tips_back() -> None:
+    session = PoseRobustnessSession(MonitorGeometry.from_config(ScreenConfig()), settle_seconds=0.0)
+    session.neutral_pose = (0.0, 0.0)
+    session.neutral_roll = 0.0
+    session.neutral_translation = (0.0, 0.0, 600.0)
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "tilt-left"
+    )
+    for roll in (9.0, 9.1, 8.9):
+        session.accepts(0.0, 0.0, roll=roll)
+    assert session._roll_convention == -1.0
+    assert not session.roll_convention_conflict
+
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "tilt-right"
+    )
+    # Parked at the previous extreme, then the instructed opposite tip.
+    for _ in range(20):
+        session.accepts(0.0, 0.0, roll=9.0)
+    for _ in range(10):
+        session.accepts(0.0, 0.0, roll=-9.0)
+    assert not session.roll_convention_conflict
+
+    stuck = PoseRobustnessSession(MonitorGeometry.from_config(ScreenConfig()), settle_seconds=0.0)
+    stuck.neutral_pose = (0.0, 0.0)
+    stuck.neutral_roll = 0.0
+    stuck.neutral_translation = (0.0, 0.0, 600.0)
+    stuck.step_index = next(
+        index for index, step in enumerate(stuck.steps) if step.pose.key == "tilt-left"
+    )
+    for roll in (9.0, 9.1, 8.9):
+        stuck.accepts(0.0, 0.0, roll=roll)
+    stuck.step_index = next(
+        index for index, step in enumerate(stuck.steps) if step.pose.key == "tilt-right"
+    )
+    for _ in range(PoseRobustnessSession._CONFLICT_CONTRADICTING_FRAMES):
+        stuck.accepts(0.0, 0.0, roll=9.0)
+
+    assert stuck.roll_convention_conflict
+
+
+def test_a_leg_that_cannot_reach_the_sample_target_is_released_not_stuck() -> None:
+    """Nothing else ends a leg, so the sample target must have a way out.
+
+    Raising it from 8 to 24 steadies each leg's median -- the correction's
+    held-out worst-leg error follows 570/sqrt(frames) px (docs/RESEARCH_LOG.md)
+    -- but it also triples how long a user whose frames keep getting rejected
+    would sit on one instruction with no escape.
+    """
+    session = PoseRobustnessSession(MonitorGeometry.from_config(ScreenConfig()), settle_seconds=0.0)
+    session.neutral_pose = (0.0, 0.0)
+    session.neutral_roll = 0.0
+    session.neutral_translation = (0.0, 0.0, 600.0)
+    session.step_index = next(
+        index for index, step in enumerate(session.steps) if step.pose.key == "left"
+    )
+    session.settling = False
+    started = session._phase_started
+
+    def turn(sequence: int, now: float) -> None:
+        session.update(
+            replace(
+                _vision_result(sequence),
+                head_pose=HeadPose(yaw=-12.0, pitch=0.0, tz=600.0, confidence=1.0),
+            ),
+            now=now,
+        )
+
+    for index in range(session._RELIEF_MIN_SAMPLES):
+        turn(index + 1, started + 0.1 * (index + 1))
+    assert session.step.key == "left"
+    assert len(session._points) == session._RELIEF_MIN_SAMPLES
+    assert session._RELIEF_MIN_SAMPLES < session.min_samples
+
+    # Still short of min_samples, but well past the relief window.
+    turn(500, started + PoseRobustnessSession._RELIEF_SECONDS + 1.0)
+
+    assert session.step.key != "left"
+
+
+def _six_state_frames(roll_gain: float, interaction_gain: float) -> list[PoseCalibrationFrame]:
+    # Turning the head rolls it a little and tilting it turns a little: the
+    # real captures show yaw legs at roll -6/+5 deg and a tilt leg at yaw
+    # +5 deg. That incidental coupling is what makes the product term
+    # identifiable at all -- the legs never *deliberately* combine the two.
+    specs = (
+        ("center", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        ("left", -12.0, 0.0, -6.0, 0.0, 0.0, 0.0),
+        ("right", 12.0, 0.0, 5.0, 0.0, 0.0, 0.0),
+        ("up", 0.0, -9.0, -1.0, 0.0, 0.0, 0.0),
+        ("down", 0.0, 9.0, -1.0, 0.0, 0.0, 0.0),
+        ("tilt-left", -1.0, 0.0, -10.0, 0.0, 0.0, 0.0),
+        ("tilt-right", 5.0, 0.0, 10.0, 0.0, 0.0, 0.0),
+        ("shift-left", 0.0, 0.0, 0.0, -30.0, 0.0, 0.0),
+        ("shift-right", 0.0, 0.0, 0.0, 30.0, 0.0, 0.0),
+        ("shift-up", 0.0, 0.0, 0.0, 0.0, -24.0, 0.0),
+        ("shift-down", 0.0, 0.0, 0.0, 0.0, 24.0, 0.0),
+        ("near", 0.0, 0.0, 0.0, 0.0, 0.0, -45.0),
+        ("far", 0.0, 0.0, 0.0, 0.0, 0.0, 45.0),
+    )
+    frames = []
+    for step, yaw, pitch, roll, head_x, head_y, depth in specs:
+        for jitter in (-0.20, -0.08, 0.08, 0.20):
+            frame = _pose_frame(
+                step, yaw + jitter, pitch - jitter * 0.25, roll, head_x=head_x, head_y=head_y
+            )
+            values = frame.sample.features.copy()
+            values[FEATURE_NAMES.index("head_z")] = 600.0 + depth
+            values[FEATURE_NAMES.index("gaze_yaw")] += (
+                roll * roll_gain + yaw * roll * interaction_gain
+            )
+            frames.append(PoseCalibrationFrame(step, replace(frame.sample, features=values)))
+    return frames
+
+
+def test_rotation_interaction_basis_captures_a_combined_turn_and_tilt() -> None:
+    """The tilt legs isolate roll on purpose, so the mixed case is unobserved.
+
+    They refuse a tilt taken while the head also turns, which is what makes
+    the roll coefficient identifiable -- and also what leaves the combined
+    yaw-and-roll case, the one natural head-following actually produces,
+    outside anything an additive basis can express. Adding just the three
+    rotation products took the head-following benchmark from 84 to 60 px and
+    from 76 to 68 px on the two sessions that have a roll leg
+    (docs/RESEARCH_LOG.md).
+    """
+    targets = np.asarray(
+        [(x, y) for y in (144.0, 720.0, 1296.0) for x in (256.0, 1280.0, 2304.0)],
+        dtype=np.float64,
+    )
+    features = np.asarray([_pose_feature(x, y) for x, y in targets for _ in range(3)])
+    base = RobustGazeCalibrationModel("neural", local_correction=False)
+    base.fit(features, np.repeat(targets, 3, axis=0))
+    frames = _six_state_frames(roll_gain=0.30, interaction_gain=0.04)
+    target = np.asarray([1280.0, 720.0], dtype=np.float64)
+
+    additive = HeadPoseCompensatedCalibrationModel.fit_from_frames(
+        base, frames, target, basis_order=1
+    )
+    interacting = HeadPoseCompensatedCalibrationModel.fit_from_frames(
+        base, frames, target, basis_order=3
+    )
+
+    assert additive.coefficients.shape == (13, 2)
+    assert interacting.coefficients.shape == (16, 2)
+    # A frame that turns *and* tilts at once, which no leg ever measured.
+    combined = _pose_frame("left", -12.0, 0.0, -14.0).sample.features.copy()
+    combined[FEATURE_NAMES.index("head_z")] = 600.0
+    combined[FEATURE_NAMES.index("gaze_yaw")] += -14.0 * 0.30 + -12.0 * -14.0 * 0.04
+    assert abs(interacting.predict(combined)[0] - 1280.0) < abs(
+        additive.predict(combined)[0] - 1280.0
+    )
+    every = np.asarray([frame.sample.features for frame in frames])
+    restored = calibration_model_from_dict(interacting.to_dict())
+    assert restored.predict(every) == pytest.approx(interacting.predict(every))
+
+
+def test_rotation_interactions_need_a_measured_roll_axis() -> None:
+    """A session captured before the tilt legs existed has no roll to cross."""
+    targets = np.asarray(
+        [(x, y) for y in (144.0, 720.0, 1296.0) for x in (256.0, 1280.0, 2304.0)],
+        dtype=np.float64,
+    )
+    features = np.asarray([_pose_feature(x, y) for x, y in targets for _ in range(3)])
+    base = RobustGazeCalibrationModel("neural", local_correction=False)
+    base.fit(features, np.repeat(targets, 3, axis=0))
+    frames = [
+        frame for frame in _six_state_frames(0.3, 0.0) if not frame.step_key.startswith("tilt-")
+    ]
+
+    with pytest.raises(ValueError, match="roll"):
+        HeadPoseCompensatedCalibrationModel.fit_from_frames(
+            base, frames, np.asarray([1280.0, 720.0], dtype=np.float64), basis_order=3
+        )

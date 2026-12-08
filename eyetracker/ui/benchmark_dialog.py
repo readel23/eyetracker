@@ -12,6 +12,7 @@ from eyetracker.calibration.benchmark import (
     BenchmarkMetrics,
     benchmark_targets,
     calculate_benchmark_metrics,
+    with_head_motion_metrics,
     with_runtime_metrics,
 )
 from eyetracker.calibration.validation import (
@@ -116,9 +117,12 @@ class BenchmarkDialog(QDialog):
         if self.session.complete:
             self._timer.stop()
             run_result = BenchmarkRunResult(
-                metrics=with_runtime_metrics(
-                    calculate_benchmark_metrics(self.session.observations, self.monitor),
-                    self._runtime_metrics,
+                metrics=with_head_motion_metrics(
+                    with_runtime_metrics(
+                        calculate_benchmark_metrics(self.session.observations, self.monitor),
+                        self._runtime_metrics,
+                    ),
+                    self.session.geometry_samples,
                 ),
                 observations=tuple(self.session.observations),
                 geometry_samples=tuple(self.session.geometry_samples),

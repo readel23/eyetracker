@@ -386,7 +386,21 @@ real-camera calibration/benchmark is still required before judging accuracy.
 The downloader retrieves pinned, SHA-256-verified versions of Google's MediaPipe Face Landmarker
 and the MIT-published ETH-XGaze ResNet-18 checkpoint from `hysts/ptgaze`. Model binaries are
 gitignored and are not redistributed by this project. The ETH-XGaze training-data/commercial-use
-caveat is documented in `models/THIRD_PARTY_MODELS.md`. Project code is proprietary; see `LICENSE`.
+caveat is documented in `models/THIRD_PARTY_MODELS.md`. That caveat applies to the downloaded
+model weights, not to this project's source code.
 
 V1 intentionally supports one person and one monitor. It does not implement eye-controlled mouse
 input, blink clicking, a virtual keyboard, cloud processing, or custom gaze-network training.
+
+## Contributing
+
+Bug reports, accuracy reports from real cameras, and pull requests are welcome. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the development setup, test commands, and what to include
+in an accuracy report. Please report security or privacy problems privately as described in
+[SECURITY.md](SECURITY.md).
+
+## License
+
+OpenGaze Desktop source code is licensed under the [Apache License 2.0](LICENSE). See
+[NOTICE](NOTICE) for attribution. Third-party models downloaded at runtime keep their own licenses;
+see [models/THIRD_PARTY_MODELS.md](models/THIRD_PARTY_MODELS.md).

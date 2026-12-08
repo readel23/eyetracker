@@ -24,12 +24,14 @@ class BenchmarkHistoryDialog(QDialog):
         title.setObjectName("title")
         root.addWidget(title)
         description = QLabel(
-            "Newest first. Compare runs only when monitor geometry, camera and setup are unchanged."
+            "Newest first. Compare runs only when monitor geometry, camera and setup are "
+            "unchanged -- and only against runs with a comparable head-motion column: a "
+            "still head and a head that follows the targets measure different things."
         )
         description.setObjectName("muted")
         description.setWordWrap(True)
         root.addWidget(description)
-        table = QTableWidget(len(records), 12)
+        table = QTableWidget(len(records), 13)
         table.setHorizontalHeaderLabels(
             (
                 "Recorded",
@@ -40,6 +42,7 @@ class BenchmarkHistoryDialog(QDialog):
                 "P90 px",
                 "P95 px",
                 "Angular deg",
+                "Head yaw deg",
                 "Total P95 ms",
                 "Capture Hz",
                 "Vision Hz",
@@ -66,6 +69,7 @@ class BenchmarkHistoryDialog(QDialog):
                 self._number(metrics.get("p90_error_px")),
                 self._number(metrics.get("p95_error_px")),
                 self._number(metrics.get("mean_angular_error_deg"), decimals=2),
+                self._number(metrics.get("head_yaw_spread_deg")),
                 self._number(metrics.get("p95_total_latency_ms")),
                 self._number(metrics.get("median_capture_fps")),
                 self._number(metrics.get("median_vision_fps")),
@@ -98,4 +102,6 @@ class BenchmarkHistoryDialog(QDialog):
             return "measurement (standard grid)"
         if variant == "confirmation":
             return "candidate check (shifted grid)"
+        if variant == "confirmation-restored":
+            return "kept model, same frames"
         return variant

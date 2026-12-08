@@ -65,6 +65,8 @@ _EYE_CORNER_ROWS = (3, 4, 5, 6)
 # itself is uncertain, the way any other soft prior in a bundle adjustment
 # is handled.
 _IRIS_RELATIVE_UNCERTAINTY = 0.035
+
+
 # personal_face_scale measures ONLY the eye-corner/iris region
 # (_EYE_CORNER_ROWS). eyetracker/vision/head_pose.py applying that same
 # scale to the whole 11-point model, including RIGID_POINT_POSITIONS (nose,
@@ -122,9 +124,16 @@ def _iris_endpoints_model(face_scale: float) -> NDArray[np.float64]:
     1.26 instead of the true 1.10) until this was fixed.
     """
     model = SolvePnPHeadPoseEstimator.MODEL_POINTS
-    centre = np.asarray(
-        [0.0, float(model[list(_EYE_CORNER_ROWS), 1].mean()), float(model[list(_EYE_CORNER_ROWS), 2].mean())]
-    ) * face_scale
+    centre = (
+        np.asarray(
+            [
+                0.0,
+                float(model[list(_EYE_CORNER_ROWS), 1].mean()),
+                float(model[list(_EYE_CORNER_ROWS), 2].mean()),
+            ]
+        )
+        * face_scale
+    )
     half_iris = IRIS_DIAMETER_MM / 2.0
     return np.asarray([centre + [half_iris, 0.0, 0.0], centre - [half_iris, 0.0, 0.0]])
 
@@ -197,9 +206,7 @@ def fit_intrinsics_bundle_adjustment(
     # re-derived here rather than imported since this stays a fully separate
     # code path per the experimental-only intent above).
     object_points = [_scaled_model_points(scale).astype(np.float32) for _ in items]
-    image_points_list = [
-        np.asarray(item.landmark_points_px, dtype=np.float32) for item in items
-    ]
+    image_points_list = [np.asarray(item.landmark_points_px, dtype=np.float32) for item in items]
     focal_guess = float(max(width, height))
     initial_matrix = np.asarray(
         [[focal_guess, 0.0, width / 2.0], [0.0, focal_guess, height / 2.0], [0.0, 0.0, 1.0]],

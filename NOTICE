@@ -1,0 +1,11 @@
+OpenGaze Desktop
+Copyright 2026 readel23 and OpenGaze Desktop contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The ETH-XGaze gaze adapter reproduces the model architecture, input normalization, head-pose
+normalization and camera-space vector convention of hysts/pytorch_mpiigaze_demo
+(https://github.com/hysts/pytorch_mpiigaze_demo), MIT License, Copyright (c) hysts.
+
+Model binaries (MediaPipe Face Landmarker, ETH-XGaze ResNet-18) are not distributed with this
+product. They are downloaded on demand under their own licenses; see models/THIRD_PARTY_MODELS.md.

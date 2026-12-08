@@ -169,6 +169,26 @@ def euler_degrees_to_matrix(rotation_deg: NDArray[np.float64]) -> NDArray[np.flo
     return rotate_roll @ rotate_yaw @ rotate_pitch
 
 
+def head_rotation_camera_to_monitor(
+    rotation_camera: NDArray[np.float64], monitor: MonitorGeometry
+) -> NDArray[np.float64]:
+    """Re-express a camera-frame head rotation in the monitor's own frame.
+
+    solvePnP reports head orientation relative to the *lens*, so a camera
+    mounted below or above the panel and aimed at the face makes an upright,
+    screen-facing user read as a large constant pitch (a measured mount 168 mm
+    below screen centre produced -14.8 deg). That value is correct for every
+    internal consumer -- gaze normalization, features and the pose correction
+    all live in camera coordinates -- but it is not what a person reading a
+    head-angle readout means by "level". This conversion exists for display
+    and reporting only.
+    """
+    rotation = np.asarray(rotation_camera, dtype=np.float64)
+    if rotation.shape != (3, 3):
+        raise ValueError("head rotation must be a 3x3 matrix")
+    return euler_degrees_to_matrix(monitor.camera_rotation_deg) @ rotation
+
+
 def camera_point_to_monitor(
     point_camera: NDArray[np.float64], monitor: MonitorGeometry
 ) -> NDArray[np.float64]:

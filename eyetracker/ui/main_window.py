@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -28,7 +29,12 @@ from PySide6.QtWidgets import (
 )
 
 from eyetracker.calibration.auto_geometry import AutoGeometryEvaluation
-from eyetracker.calibration.benchmark import BenchmarkMetrics, benchmark_targets
+from eyetracker.calibration.benchmark import (
+    BenchmarkMetrics,
+    benchmark_targets,
+    calculate_benchmark_metrics,
+    with_head_motion_metrics,
+)
 from eyetracker.calibration.benchmark_refinement import (
     BenchmarkRefinement,
     refine_from_benchmark,
@@ -43,9 +49,17 @@ from eyetracker.calibration.profile import (
     calibration_context_fingerprint,
 )
 from eyetracker.calibration.run_store import CalibrationRunStore
+from eyetracker.calibration.validation import (
+    GeometryValidationSample,
+    ValidationObservation,
+    observations_for_model,
+)
 from eyetracker.camera.calibration import CameraCalibrationStore, CameraIntrinsics
 from eyetracker.camera.camera_manager import CameraManager
-from eyetracker.config import AppConfig
+from eyetracker.config import (
+    AppConfig,
+    personal_gaze_model_path,
+)
 from eyetracker.dataset.recorder import DatasetRecorder, create_dataset_session
 from eyetracker.filtering.factory import create_temporal_filter
 from eyetracker.gaze.factory import create_gaze_estimator
@@ -55,7 +69,12 @@ from eyetracker.recording.benchmark_history import BenchmarkHistoryStore
 from eyetracker.recording.csv_recorder import CsvRecorder
 from eyetracker.recording.heatmap import export_heatmap
 from eyetracker.recording.replay import ReplayTimeline, iter_recording
-from eyetracker.screen.geometry import CameraPlacement, MonitorGeometry
+from eyetracker.screen.geometry import (
+    CameraPlacement,
+    MonitorGeometry,
+    euler_degrees_to_matrix,
+    head_rotation_camera_to_monitor,
+)
 from eyetracker.screen.geometry_store import AutomaticGeometryStore, GeometryContext
 from eyetracker.screen.projector import ScreenProjector
 from eyetracker.tracking.tracker import Tracker
@@ -67,7 +86,7 @@ from eyetracker.ui.corneal_reflection_dialog import (
     CornealReflectionDialog,
     CornealReflectionResultDialog,
 )
-from eyetracker.ui.dataset_dialog import DatasetCaptureDialog
+from eyetracker.ui.dataset_dialog import DatasetCaptureDialog, DatasetPhase
 from eyetracker.ui.geometry_scene import GeometrySceneDialog
 from eyetracker.ui.i18n import tr
 from eyetracker.ui.point_geometry_experiment_dialog import (
@@ -82,8 +101,11 @@ from eyetracker.ui.quality_dashboard import (
 )
 from eyetracker.ui.replay_dialog import ReplayDialog
 from eyetracker.vision.face_landmarks import MediaPipeFaceLandmarker
+from eyetracker.vision.face_model_store import FaceModelStore
+from eyetracker.vision.face_personalization import APPLY_MEASURED_FACE_MODEL
+from eyetracker.vision.geometry import rotation_matrix_to_euler_degrees
 from eyetracker.vision.head_pose import SolvePnPHeadPoseEstimator
-from eyetracker.vision.models import EyeObservation, VisionResult
+from eyetracker.vision.models import EyeObservation, HeadPose, VisionResult
 from eyetracker.vision.pipeline import VisionPipeline
 
 APP_STYLE = """
@@ -192,6 +214,53 @@ def _calibration_model_label(model) -> str:
     return model_type
 
 
+def _dataset_phases(monitor: MonitorGeometry) -> tuple[DatasetPhase, ...]:
+    """Three passes, so an offline replay can fit on one and score on others.
+
+    The live pipeline fits a calibration and then benchmarks it on a
+    different grid, twice -- once still and once while the head follows the
+    target. A dataset with a single pass cannot reproduce that: everything it
+    can measure is in-sample. That is precisely how the earlier 143-frame
+    recording came to endorse two changes that live sessions then contradicted
+    (docs/RESEARCH_LOG.md, Findings 33 and 34).
+
+    So the passes mirror the pipeline's own structure. `calibration` is the
+    training set. `still` uses the shifted grid, so scoring it is never a
+    memorised-position test. `motion` uses the same shifted grid with the head
+    turning toward each target, which is the condition the whole head-motion
+    investigation is about and the one no recording has yet captured densely.
+    """
+    return (
+        DatasetPhase(
+            name="calibration",
+            targets=benchmark_targets(monitor, count=25, seed=20260811),
+            title="Пасс 1 — калибровка",
+            instruction=(
+                "Смотрите в центр точки. "
+                "Голову держите неподвижно и ровно, "
+                "как при обычной калибровке."
+            ),
+        ),
+        DatasetPhase(
+            name="still",
+            targets=benchmark_targets(monitor, count=25, variant="confirmation"),
+            title="Пасс 2 — проверка, голова неподвижна",
+            instruction=("Точки стоят в других местах. Снова только глазами, голова неподвижна."),
+        ),
+        DatasetPhase(
+            name="motion",
+            targets=benchmark_targets(monitor, count=25, variant="confirmation"),
+            title="Пасс 3 — поворачивайте голову",
+            instruction=(
+                "Те же точки, но поворачивайте к каждой "
+                "голову, а не только глаза. "
+                "Доведите поворот до конца и замрите, "
+                "пока точка не сменится."
+            ),
+        ),
+    )
+
+
 def _running_source_version() -> str:
     """Short git commit hash of the running source tree, with a "+" suffix
     if there are uncommitted changes -- displayed in the corner of the main
@@ -240,6 +309,43 @@ class MetricCard(QFrame):
         self.value.setObjectName("metricValue")
         layout.addWidget(self.caption)
         layout.addWidget(self.value)
+
+
+def _median_band_line(metrics: BenchmarkMetrics) -> str:
+    """Say how far the median could move if the run were simply repeated.
+
+    Twenty-five targets is not many and their difficulty varies. Resampling
+    a recorded head-following run's own targets put its median anywhere from
+    40 to 117 px against a reported 69 px, and splitting that same run's
+    frames into halves gave 50 px against 79 px (docs/RESEARCH_LOG.md).
+    Without the band, two runs that differ only by that get read as progress
+    or regression.
+    """
+    if not math.isfinite(metrics.median_error_low_px):
+        return ""
+    return (
+        f"Repeat-run band for the median: {metrics.median_error_low_px:.0f}"
+        f"-{metrics.median_error_high_px:.0f} px "
+        f"(10-90%, resampling this run's own targets)\n"
+    )
+
+
+def _head_motion_line(metrics: BenchmarkMetrics) -> str:
+    """Say how much the head moved, so the error number can be read honestly.
+
+    A run measured with a still head and one measured while the user turns
+    to follow the targets are different measurements: on recorded pairs the
+    same model scored 41 px on the first and 110 px on the second
+    (docs/RESEARCH_LOG.md). Reporting only the error hid which one happened.
+    """
+    if not math.isfinite(metrics.head_yaw_spread_deg):
+        return ""
+    moved = metrics.head_yaw_spread_deg >= 4.0 or metrics.head_pitch_spread_deg >= 4.0
+    condition = "head followed the targets" if moved else "head held still"
+    return (
+        f"Head motion during the run: yaw {metrics.head_yaw_spread_deg:.1f} deg, "
+        f"pitch {metrics.head_pitch_spread_deg:.1f} deg ({condition})\n"
+    )
 
 
 class MainWindow(QMainWindow):
@@ -301,6 +407,7 @@ class MainWindow(QMainWindow):
         self._migrate_v9_camera_rotation_contamination()
         self._active_geometry_context: GeometryContext | None = None
         self.camera_calibration_store = CameraCalibrationStore()
+        self._face_model_store = FaceModelStore()
         self.benchmark_history = BenchmarkHistoryStore()
         self.recorder: CsvRecorder | None = None
         self._last_recording_path: Path | None = None
@@ -616,9 +723,7 @@ class MainWindow(QMainWindow):
         self.version_label = QLabel(_running_source_version())
         self.version_label.setObjectName("muted")
         self.version_label.setStyleSheet("color: #64748b; font-family: monospace;")
-        self.version_label.setToolTip(
-            self._tr("Git commit of the currently running source tree")
-        )
+        self.version_label.setToolTip(self._tr("Git commit of the currently running source tree"))
         heading_row.addWidget(self.version_label)
         root_layout.addLayout(heading_row)
 
@@ -1395,6 +1500,14 @@ class MainWindow(QMainWindow):
                 temporal_filter,
                 ray_corrector,
             )
+            # The measured face model is published before the first frame is
+            # ever processed, so every head pose this session -- and therefore
+            # every gaze normalization crop and calibration feature -- comes
+            # from one set of anchors. Applying it mid-session would leave a
+            # calibration scoring features it was never fitted on.
+            stored_face_model = self._face_model_store.load() if APPLY_MEASURED_FACE_MODEL else None
+            if stored_face_model is not None:
+                pipeline.set_personal_face_model(stored_face_model.model_points)
             tracker = Tracker(CameraManager(camera_config), pipeline)
             tracker.start()
         except Exception as exc:  # noqa: BLE001 - report native startup failures
@@ -1458,9 +1571,7 @@ class MainWindow(QMainWindow):
                 f"{active_device.backend}"
             )
         if active_device is not None and active_device.exposure_locked is not None:
-            lock_label = (
-                self._tr("locked") if active_device.exposure_locked else self._tr("auto")
-            )
+            lock_label = self._tr("locked") if active_device.exposure_locked else self._tr("auto")
             self.model_status.setText(
                 f"{self.model_status.text()} · {self._tr('Exposure')}: {lock_label}"
             )
@@ -1531,6 +1642,8 @@ class MainWindow(QMainWindow):
             auto_camera_aim=self.automatic_geometry.isChecked(),
             metric_intrinsics_available=getattr(self, "_camera_intrinsics", None) is not None,
             camera_index=int(self.camera_combo.currentData()),
+            camera_calibration_store=self.camera_calibration_store,
+            face_model_store=self._face_model_store,
             physical_camera_anchor_mm=(
                 None
                 if self.automatic_geometry.isChecked() or self._active_geometry_context is None
@@ -1780,6 +1893,14 @@ class MainWindow(QMainWindow):
         ray_note = str(getattr(self._calibration_dialog, "ray_stabilization_note", ""))
         expression_note = str(getattr(self._calibration_dialog, "expression_refinement_note", ""))
         selection_note = str(getattr(self._calibration_dialog, "model_selection_note", ""))
+        face_model_note = str(getattr(self._calibration_dialog, "face_model_note", ""))
+        # Which gaze model produced this run. An A/B between the stock
+        # checkpoint and a personally fine-tuned one is two sessions minutes
+        # apart, and a report that does not say which is which is worth very
+        # little afterwards.
+        gaze_model_note = ""
+        if self.config.gaze.model_path == personal_gaze_model_path():
+            gaze_model_note = self._tr("Personally fine-tuned gaze model was active for this run.")
         self._quality_note = "\n".join(
             note
             for note in (
@@ -1788,6 +1909,8 @@ class MainWindow(QMainWindow):
                 expression_note,
                 pose_reuse_note,
                 pose_note,
+                face_model_note,
+                gaze_model_note,
                 self._quality_note,
             )
             if note
@@ -1809,6 +1932,29 @@ class MainWindow(QMainWindow):
             language=self.language,
         )
         dialog.exec()
+
+    def _screen_relative_head_angles(self, pose: HeadPose) -> tuple[float, float, float]:
+        """Return the head-angle readout in the frame the user judges it in.
+
+        solvePnP measures head orientation against the lens. With the camera
+        mounted below the panel and aimed at the face, an upright user reads
+        as a large constant pitch (-14.8 deg on the measured 168 mm mount),
+        which looks like a defect even though every internal consumer needs
+        exactly that camera-frame value. Only this readout is converted.
+        """
+        if not pose.confidence:
+            return pose.yaw, pose.pitch, pose.roll
+        try:
+            monitor = self._geometry_scene_monitor()
+        except (ValueError, RuntimeError):
+            return pose.yaw, pose.pitch, pose.roll
+        rotation = head_rotation_camera_to_monitor(
+            euler_degrees_to_matrix(
+                np.asarray([pose.yaw, pose.pitch, pose.roll], dtype=np.float64)
+            ),
+            monitor,
+        )
+        return rotation_matrix_to_euler_degrees(rotation)
 
     def _geometry_scene_monitor(self) -> MonitorGeometry:
         if self.tracker is not None and self.tracker.pipeline.screen_projector is not None:
@@ -1952,6 +2098,67 @@ class MainWindow(QMainWindow):
         dialog.finished.connect(self._benchmark_closed)
         dialog.start()
 
+    @staticmethod
+    def _score_model_on_samples(
+        model: CalibrationModel,
+        samples: list[GeometryValidationSample],
+        monitor: MonitorGeometry,
+    ) -> tuple[BenchmarkMetrics, list[ValidationObservation]] | None:
+        """Re-score an arbitrary model on frames another model was measured on."""
+        try:
+            observations = observations_for_model(samples, model)
+            if len(observations) < 5:
+                return None
+            metrics = with_head_motion_metrics(
+                calculate_benchmark_metrics(observations, monitor), samples
+            )
+        except (ValueError, RuntimeError, np.linalg.LinAlgError):
+            return None
+        return metrics, observations
+
+    def _record_retained_model_score(
+        self,
+        restored: CalibrationModel,
+        monitor: MonitorGeometry,
+        scored: tuple[BenchmarkMetrics, list[ValidationObservation]],
+        candidate_metrics: BenchmarkMetrics,
+    ) -> str:
+        """Report and store the model the user keeps, on the frames just captured.
+
+        The shifted confirmation run exists to judge a temporary refinement,
+        and when that refinement is rejected the run has measured a model
+        nobody keeps. That would be a footnote except this is also the only
+        run where the head moves: measured across the recorded pairs, the
+        standard run holds the head to under 1 degree of yaw while the
+        confirmation run covers 12-27 degrees (docs/RESEARCH_LOG.md). So
+        rejecting the candidate was leaving the shipped model with no
+        head-motion measurement at all.
+
+        The frames are already captured and stored, so re-scoring the
+        restored model on them costs the user nothing and produces the
+        number they actually care about.
+        """
+        restored_metrics, observations = scored
+        try:
+            self.benchmark_history.append(
+                restored_metrics,
+                monitor,
+                restored,
+                observations=observations,
+                target_variant="confirmation-restored",
+                model_label=_calibration_model_label(restored),
+                context=self._diagnostic_context(),
+            )
+        except OSError:
+            pass
+        return (
+            "The model you keep, scored on these same frames: median "
+            f"{restored_metrics.median_error_px:.1f} px, P95 "
+            f"{restored_metrics.p95_error_px:.1f} px "
+            f"(the candidate scored {candidate_metrics.median_error_px:.1f} / "
+            f"{candidate_metrics.p95_error_px:.1f} px).\n"
+        )
+
     def _benchmark_completed(self, result: BenchmarkRunResult) -> None:
         metrics = result.metrics
         history_note = ""
@@ -1983,6 +2190,12 @@ class MainWindow(QMainWindow):
                 history_note = f"Could not save benchmark history: {exc}\n"
             if target_variant == "confirmation" and self._pending_benchmark_refinement:
                 refinement, previous_model, baseline_metrics = self._pending_benchmark_refinement
+                # The candidate and the retained model must be judged on the
+                # same frames. The standard run's own metrics were captured
+                # with the head still; this run's were not.
+                retained = self._score_model_on_samples(previous_model, samples, monitor)
+                if retained is not None:
+                    baseline_metrics = retained[0]
                 accepted, reason = should_accept_refinement_confirmation(baseline_metrics, metrics)
                 if accepted:
                     try:
@@ -2008,6 +2221,10 @@ class MainWindow(QMainWindow):
                     self._quality_model_name = _calibration_model_label(previous_model)
                     refinement_outcome = "candidate rejected; previous model restored"
                     refinement_note = f"\nTemporary dense refinement was rolled back: {reason}.\n"
+                    if retained is not None:
+                        refinement_note += self._record_retained_model_score(
+                            previous_model, monitor, retained, metrics
+                        )
                 self._pending_benchmark_refinement = None
                 self._refresh_passive_availability()
             if (
@@ -2060,6 +2277,8 @@ class MainWindow(QMainWindow):
                 f"total latency P95: {metrics.p95_total_latency_ms:.1f} ms\n"
                 f"Capture / vision: {metrics.median_capture_fps:.1f} / "
                 f"{metrics.median_vision_fps:.1f} Hz; dropped {metrics.dropped_frames}\n"
+                f"{_median_band_line(metrics)}"
+                f"{_head_motion_line(metrics)}"
                 f"{history_note}{refinement_note}"
                 f"Mean angular error: {metrics.mean_angular_error_deg:.2f} deg"
             )
@@ -2092,6 +2311,8 @@ class MainWindow(QMainWindow):
             f"{metrics.p95_total_latency_ms:.1f} ms\n"
             f"Capture / vision: {metrics.median_capture_fps:.1f} / "
             f"{metrics.median_vision_fps:.1f} Hz · dropped {metrics.dropped_frames}\n"
+            f"{_median_band_line(metrics)}"
+            f"{_head_motion_line(metrics)}"
             f"{history_note}"
             f"{refinement_note}"
             f"Mean angular error: {metrics.mean_angular_error_deg:.2f}°",
@@ -2243,6 +2464,7 @@ class MainWindow(QMainWindow):
             "Dataset capture stores camera images",
             "This developer mode writes identifiable camera frames, normalized face images, "
             "eye crops and landmarks to disk. Nothing is uploaded.\n\n"
+            "Three passes of 25 targets, about four minutes and roughly 400 MB.\n\n"
             "Continue only if the person in view has consented.",
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
@@ -2257,13 +2479,23 @@ class MainWindow(QMainWindow):
         if not base:
             return
         monitor = self.tracker.pipeline.screen_projector.monitors[0]
-        targets = benchmark_targets(monitor, count=25, seed=20260811)
+        phases = _dataset_phases(monitor)
+        targets = tuple(target for phase in phases for target in phase.targets)
         try:
             session_directory = create_dataset_session(Path(base))
             recorder = DatasetRecorder(
                 session_directory,
                 monitor,
                 targets,
+                # Keep every usable frame. The previous defaults -- one sample
+                # per 80 ms and a 0.2 confidence floor -- produced 4 to 6 frames
+                # per target instead of the ~35 a 1.2 s window holds, because
+                # head motion is exactly what drives confidence toward that
+                # floor and this capture asks for head motion. A research
+                # dataset can be filtered afterwards; frames never written
+                # cannot be recovered.
+                minimum_confidence=0.05,
+                minimum_interval_seconds=0.0,
                 capture_context={
                     "calibration": self._profile_context,
                     "gaze": {
@@ -2283,7 +2515,7 @@ class MainWindow(QMainWindow):
         self.calibrate_button.setEnabled(False)
         self.benchmark_button.setEnabled(False)
         self.dataset_action.setEnabled(False)
-        dialog = DatasetCaptureDialog(self.tracker, monitor, targets, recorder, self)
+        dialog = DatasetCaptureDialog(self.tracker, monitor, phases, recorder, self)
         self._dataset_dialog = dialog
         dialog.completed.connect(self._dataset_completed)
         dialog.finished.connect(self._dataset_closed)
@@ -2613,6 +2845,7 @@ class MainWindow(QMainWindow):
             self.tracker.pipeline.head_pose_estimator if self.tracker is not None else None
         )
         distance_is_metric = getattr(head_pose_estimator, "intrinsics", None) is not None
+        pose_yaw, pose_pitch, pose_roll = self._screen_relative_head_angles(pose)
         distance = (
             f"{' ' if distance_is_metric else '≈'}{pose.tz:0.0f} mm" if pose.confidence else "—"
         )
@@ -2620,18 +2853,18 @@ class MainWindow(QMainWindow):
         gaze_pitch = f"{gaze.pitch:+6.1f}°" if gaze else "     —"
         if self.language == "ru":
             self.pose_label.setText(
-                f"Голова ↔   {pose.yaw:+6.1f}°\n"
-                f"Голова ↕   {pose.pitch:+6.1f}°\n"
-                f"Наклон     {pose.roll:+6.1f}°\n"
+                f"Голова ↔   {pose_yaw:+6.1f}°\n"
+                f"Голова ↕   {pose_pitch:+6.1f}°\n"
+                f"Наклон     {pose_roll:+6.1f}°\n"
                 f"Взгляд ↔   {gaze_yaw}\n"
                 f"Взгляд ↕   {gaze_pitch}\n"
                 f"{'Дистанция' if distance_is_metric else 'Оценка дистанции'}  {distance}"
             )
         else:
             self.pose_label.setText(
-                f"Head yaw   {pose.yaw:+6.1f}°\n"
-                f"Head pitch {pose.pitch:+6.1f}°\n"
-                f"Head roll  {pose.roll:+6.1f}°\n"
+                f"Head yaw   {pose_yaw:+6.1f}°\n"
+                f"Head pitch {pose_pitch:+6.1f}°\n"
+                f"Head roll  {pose_roll:+6.1f}°\n"
                 f"Gaze yaw   {gaze_yaw}\n"
                 f"Gaze pitch {gaze_pitch}\n"
                 f"{'Distance' if distance_is_metric else 'Est. distance'}   {distance}"
