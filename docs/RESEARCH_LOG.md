@@ -6439,3 +6439,854 @@ ship it changes an architectural fact: the gaze model becomes per-user and
 per-camera rather than a shared asset, which needs the same treatment the
 face model got -- stored beside the profile, applied only when present, and
 disabled by a single flag.
+
+---
+
+## 2026-09-07 — the 6-DoF budget, measured against a target the tracker cannot argue with
+
+### Context
+
+The goal this work is aimed at is one sentence: the accuracy of dedicated
+hardware, held across the full range of head movement. Everything in this log
+so far has attacked one half or the other without a number that separates
+them, and "head motion costs accuracy" has been an observation rather than a
+budget.
+
+There is a measurement sitting unused in every calibration run. The head-pose
+stage holds the user's fixation on the screen centre -- a physically known
+point -- while driving the head through thirteen labelled legs that cover all
+six degrees of freedom separately. The gaze target never moves. So the true
+gaze direction is computable per frame, from that frame's own estimated eye
+position to that known point, and every degree the estimate departs from it is
+error with a label saying which degree of freedom caused it.
+
+Eighty-three stored runs carry that stage. Forty-nine survive the checks below,
+about 17 000 frames.
+
+Two things had to be right for the number to mean anything. Turning the head
+carries the eye several centimetres sideways, which genuinely rotates the true
+gaze direction by several degrees; comparing against a fixed direction would
+charge that real rotation to the tracker, so the truth is recomputed per frame
+from that frame's origin. And a constant angular offset is not a 6-DoF defect
+-- personal calibration removes exactly that -- so everything is reported
+relative to the same session's still-head median.
+
+One confound in the recorded stage cost an afternoon before it was caught. The
+feature vector's `raw_screen_*` is not the same quantity in every run: where a
+personal ray correction was already active it holds the corrected ray, and
+elsewhere the neural one. A table built from it splits cleanly into two
+populations that are not two regimes of anything physical, only two schemas.
+Both rays are reconstructed here from the stored origins and directions
+instead, which are unambiguous.
+
+### Finding 50 — the estimator loses half a degree per degree of head yaw
+
+Uncorrected neural ray, median over sessions, against the known target
+(`scripts/check_sixdof_leak.py`, `scripts/check_pose_invariance.py`):
+
+```
+axis    response       sessions   shipped correction removes
+yaw     0.55 deg/deg        49                          74%
+pitch   0.37 deg/deg        48                          32%
+roll    0.12 deg/deg        12                         -81%
+x       0.59 deg/cm         42                          50%
+y       0.45 deg/cm         35                          38%
+z       0.28 deg/cm         29                          21%
+```
+
+Turning the head twelve degrees -- an ordinary glance across a monitor -- moves
+the uncorrected estimate about six degrees while the eye holds still. In screen
+units that is 24 px per degree of yaw on this panel, and the two computations
+agree with each other through an independent conversion.
+
+The roll row is the one to act on: the personal ray correction does not reduce
+the roll response, it increases it by four fifths. Roll rests on twelve
+sessions and is the weakest row here, but a correction making an axis worse is
+a different kind of finding from a correction being small, and the sign is
+consistent.
+
+Alongside, this reproduces the still-head wander at 0.57 deg from a completely
+different direction than Findings 36-46 measured it -- those worked from
+within-fixation spread in the network's own angles, this from the ray's
+angular error against a known point. Landing on 0.57 against their 0.63 is the
+strongest evidence so far that both instruments are measuring the real thing.
+
+### Finding 51 — the yaw defect is a law: the estimate under-rotates by 23%
+
+Regressing the signed error on all six head axes, per session, then comparing
+the sessions (`scripts/check_pose_gain_law.py`):
+
+```
+term        median    p25     p75   sign agrees
+yaw.h       -0.228 -0.343  -0.147          96%
+roll.h       0.100  0.035   0.170          80%
+yaw.v        0.114  0.043   0.292          80%
+pitch.v      0.094  0.020   0.150          80%
+x.h          0.031  0.017   0.046          85%
+y.h          0.001 -0.006   0.007          50%
+```
+
+**The horizontal error moves -0.228 degrees for every degree of head yaw, and
+that sign holds in 44 of 46 sessions.** The estimate does not stay on the
+target when the head turns; it follows the head, by 23% of the turn. That is a
+structural property of the estimator, not session noise, and it is the single
+largest identified term in the whole 6-DoF budget.
+
+Consistency of sign is not the same as consistency of size: the quartiles span
+a factor of 2.3, so the number itself is personal or session-dependent even
+though its direction is not. Fitting the law on every session but one and
+applying it to the held-out session takes 11% off that session's median
+head-motion error and 43% off its tail. Refitting the same shape on the
+held-out session itself -- an in-sample ceiling, not a claim -- reaches 30% and
+59%, and still leaves 1.01 deg.
+
+So a shipped constant is worth having for the tail and cannot solve the
+problem, and neither can a per-session version of the same shape.
+
+### Finding 52 — head position explains half the motion error, but only locally
+
+The shape had to be ruled out before blaming the estimator. Each session is cut
+into held-out temporal blocks, three folds, and four shapes are fitted on some
+blocks and scored on the others (`scripts/check_pose_model_ceiling.py`).
+Blocks rather than random frames, because the estimate's noise is correlated
+over 250-300 ms and random splitting would let a flexible model score against
+its own copy of that noise.
+
+Neural ray, one-second blocks, 23 sessions:
+
+```
+shape         median    P95   median gain   P95 gain   sessions improved
+none            1.50   6.70            0%         0%              0/23
+linear          1.26   4.04           16%        40%             21/23
+quadratic       1.17   5.67           22%        15%             22/23
+neighbours      0.80   2.87           47%        57%             23/23
+```
+
+**Local interpolation over the observed head positions halves the median
+head-motion error and improves every session tested.** The linear shape that
+ships captures a third of what is there.
+
+The obvious objection is noise leakage, so the block length was swept: 0.4 s,
+1 s and 3 s give 46%, 47% and 34%. The advantage survives blocks three times
+longer than the noise correlation, which it would not if it were memorising
+neighbouring frames.
+
+Run again on top of the shipped corrected ray rather than the neural one, the
+same model reaches 0.82 deg from a starting point of 1.00. **Two different
+starting points, 1.50 and 1.00, land on 0.80 and 0.82.** A floor that two
+independent paths hit is a property of the data, not of the model: it is the
+part of head-motion error that head position does not explain at all.
+
+### The budget
+
+```
+0.57 deg   still head -- the network's own wander, unchanged by any of this
+0.80 deg   the floor of every possible correction that is a function of head pose
+1.00 deg   what the shipped chain achieves today under head motion
+1.50 deg   the uncorrected estimator under head motion
+```
+
+That is the whole 6-DoF problem in four numbers, and it says where the next
+work belongs. Closing 1.00 to 0.80 is a correction-shape problem and is worth
+roughly a fifth of the motion error. Closing 0.80 to 0.57 cannot be done with
+any function of head pose and needs the estimator itself. And 0.57 is the wall
+that the goal's first half runs into, which Finding 49's fine-tuned checkpoint
+is the only thing that has ever moved -- to 0.507 deg, offline, still awaiting
+its live confirmation.
+
+Worth recording that the parallel working copy arrived at local interpolation
+in the same six-dimensional pose space independently and on the same day, from
+live sessions rather than from this archive, and measured 17.6% on its own
+independent cross-pass metric. The ceiling measured here says the shape is
+right and there is more in it than that.
+
+### What this does not establish
+
+The user's own fixation accuracy during a head turn is not measured anywhere
+here. If gaze systematically lags a head turn, part of what is charged to the
+tracker is oculomotor behaviour. The size argues against it mattering much --
+at 20 degrees of yaw the user would have to be looking 11 degrees off the dot
+-- and the live benchmark's still-versus-moving ratio corroborates the effect
+independently, but the confound is real and unbounded by this data.
+
+The neighbour result is within-session throughout. Whether a local pose model
+fitted in one session transfers to the next is a separate question, and
+Finding 45 gives reason for caution: the screen mapping itself decays enough
+between sessions to need six parameters relearned.
+
+Roll rests on twelve sessions. Every other axis has thirty or more.
+
+### Verification
+
+`python -m ruff check scripts` and `ruff format --check` pass on the four new
+scripts. No application code was touched; these read the stored runs and write
+nothing outside their own report.
+
+## 2026-09-07 (continued) — the pose correction cannot be inherited, and the floor is not motion
+
+### Finding 53 — the local correction transfers to no other session, not even the next one
+
+Finding 52's ceiling is only reachable if the local response belongs to the
+person and the rig. A product fits during calibration and then has to be right
+afterwards; it cannot interleave its training blocks with the frames it is
+about to be scored on. So the same model was fitted with whole sessions held
+out (`scripts/check_pose_model_transfer.py`):
+
+```
+shape       median    P95   median gain   P95 gain   sessions improved
+none          1.49   7.23            0%         0%             0/41
+linear        1.32   4.12           12%        43%            29/41
+transfer      1.28   4.17           15%        42%            31/41
+sameday       1.28   4.18           15%        42%            27/41
+nearest       1.22   4.11           18%        43%            30/41
+own           0.80   2.46           46%        66%            40/41
+```
+
+`transfer` pools every other session, `sameday` restricts to the same calendar
+day, `nearest` uses the single session recorded closest in time, and `own` is
+Finding 52's within-session ceiling.
+
+**Carrying the local model into another session recovers 18% against the 46%
+available inside it, and barely beats the shared linear law.** Whatever it
+learns is almost entirely specific to the recording it was fitted on.
+
+The natural reading is decay, and that turns out to be wrong. Binned by how
+long before the held-out session the training session was recorded:
+
+```
+gap to nearest session     sessions   share of the in-session gain recovered
+5-30 minutes                     16                                     30%
+30 minutes - 3 hours             17                                     37%
+3-24 hours                        6                                      9%
+over a day                        2                                     20%
+```
+
+Flat, and low everywhere. Two sessions eleven minutes apart share no more of
+this than two sessions a week apart. Something that fails equally at eleven
+minutes and at a week is not fading with time; it is being replaced by each
+calibration run.
+
+### Finding 54 — and it is not the re-estimated geometry either
+
+Between two runs eleven minutes apart the person, the room and the lens are
+identical. What differs is everything the run measures for itself: focal
+lengths, principal point, camera position and orientation. Finding 20 recorded
+a 26% focal spread from a fixed lens, and all of it enters the ray. That made a
+clean hypothesis -- sessions whose geometry came out alike should transfer to
+each other.
+
+Over all 600 ordered pairs of the 25 sessions with enough frames, scoring each
+pair's transfer gain against how differently the two runs measured the rig
+(`scripts/check_pose_transfer_mechanism.py`):
+
+```
+geometry distance   pairs   median gain
+      0.6 -  5.9      120            2%
+      5.9 -  8.9      120            7%
+      8.9 - 12.2      120            2%
+     12.2 - 17.5      120           -1%
+     17.5 - 43.6      120            1%
+```
+
+Rank correlation -0.09. **The hypothesis is refuted:** pairs that agreed on the
+optics to within a percent transfer no better than pairs that disagreed
+wildly. Pose coverage does a little better at +0.13 -- the best-covered fifth
+of pairs reaches 10% -- and that is the whole of it. Median transfer gain over
+every pair is 2%.
+
+### Finding 55 — the within-session model is reading the head, not the clock
+
+A model that works inside a recording and nowhere outside it is the signature
+of a confound, and this stage has a candidate. Its legs run in a fixed order
+over some minutes, so head position and elapsed time move together; a slow
+drift in the estimate would be reachable through that correlation and would
+carry nothing to the next recording.
+
+The same held-out protocol with the predictors swapped
+(`scripts/check_pose_or_clock.py`). The stage's wall-clock stamps are finite on
+only 5% of frames, but those few are monotone in storage order, which confirms
+capture order, so the frame index serves as the clock:
+
+```
+predictors   median    P95   median gain   sessions improved
+none           1.50   6.70            0%              0/23
+clock          1.42   6.20            6%             15/23
+pose           0.80   2.87           47%             23/23
+both           0.94   3.59           37%             23/23
+```
+
+**Pose beats the clock in 23 sessions out of 23**, and the clock alone is worth
+6% against pose's 47%. Finding 52 stands: the response is genuinely indexed by
+where the head is. It simply gets redrawn between calibrations.
+
+Adding the clock to pose makes things worse, which is the neighbour metric
+being diluted by an uninformative axis rather than anything about drift.
+
+### Finding 56 — the remaining floor is not velocity, and this stage cannot say more
+
+Removing the position model leaves 0.79 deg. Latency is the standard
+explanation for what position cannot reach: capture, landmarks, normalisation
+and the network all cost time, so the estimate describes a head that has moved
+on, and that error scales with velocity rather than position.
+
+Fitting the six axis velocities on the leftover, same held-out blocks
+(`scripts/check_motion_floor.py`):
+
+```
+predictors               median    P95   vs pose   improved over pose
+pose                       0.79   2.60        0%                 0/23
+pose+velocity              0.96   2.87      -21%                 0/23
+pose+velocity+speed        0.98   2.97      -24%                 0/23
+```
+
+Worse, in every session. But the null is on data that cannot test the question,
+and that is the more useful result. Per-frame head motion in this stage,
+pooled over recent sessions:
+
+```
+axis     median      p90       p99
+yaw      0.066    0.674     1.987   deg per frame
+pitch    0.113    0.594     1.620
+x        0.205    3.120     7.384   mm per frame
+```
+
+A median of 0.066 deg per frame is 2 deg/s. Only 6% of frames exceed 30 deg/s.
+**The stage is a sequence of held poses, so it has no velocity to speak of**,
+and this result neither supports nor contradicts the parallel copy's velocity
+work, which was measured on continuously moving recordings.
+
+What it does establish is sharper than the velocity question. The 0.80 deg
+floor is measured on an essentially stationary head at a variety of held
+positions. It is therefore not a dynamic effect at all: it is the error the
+estimator makes at a given, settled head position that head position does not
+predict. The same pose, twice, gives different errors.
+
+### Where this leaves the 6-DoF goal
+
+```
+0.57 deg   still head at the neutral pose -- the network's own wander
+0.80 deg   held poses, after the best possible model of head position
+1.00 deg   what the shipped chain achieves under head motion
+1.50 deg   the uncorrected estimator under head motion
+```
+
+Three things follow for the product, and they are all decisions rather than
+directions.
+
+The head-motion correction has to be local and it has to be re-measured every
+calibration. A shipped population prior is worth 12%, and inheriting the
+previous session's model is worth 18%, against 46% for measuring it now. There
+is no version of this that ships as a constant.
+
+A stale pose model should be discarded rather than reused. On several sessions
+`nearest` scored worse than no correction at all, so inheriting one is not a
+free head start; it is a coin flip.
+
+And the 0.80 deg floor belongs to the estimator. It is not time, not geometry,
+not velocity, and not position -- it is what the image does at a fixed
+position, which is the same quantity Findings 40-49 were measuring as
+within-fixation wander, now showing up as pose-indexed irreproducibility.
+Making the network less sensitive to the image is the only lever left on it,
+and Finding 49's fine-tuned checkpoint is the only thing that has ever moved
+that number.
+
+### Verification
+
+`ruff check` and `ruff format --check` pass on all eight scripts added today.
+The pre-existing lint failures elsewhere in `scripts/` are untouched. No
+application code was modified; every script reads the stored runs and writes
+only its own report.
+
+## 2026-09-07 (continued 2) — the correction that transfers is the one that does not use the measured head pose
+
+### Finding 57 — the floor is not noise: the network's own embedding predicts it
+
+Finding 56 left the 0.80 deg floor as an error the estimator makes at a settled
+head position that head position does not predict. The only other thing that
+differs between two visits to the same position is the image, and the network's
+512-value appearance embedding is stored for every frame of the stage, so that
+is directly testable (`scripts/check_floor_is_appearance.py`).
+
+Five hundred predictors against a few hundred frames will fit anything, so the
+embedding is reduced to a fixed number of components computed on the training
+blocks only, and the whole pipeline is run a second time with the embedding
+rows permuted -- same dimensions, same capacity, no correspondence.
+
+Held-out blocks of one second, 23 sessions, sweeping the budget:
+
+```
+components   pose   pose+appearance   pose+shuffled   real beats shuffled
+         4   0.80              0.89            0.88                 4/23
+        12   0.80              0.89            0.88                10/23
+        30   0.80              0.81            0.92                20/23
+        60   0.80              0.67            1.01                23/23
+       100   0.80              0.65            1.07                23/23
+       160   0.80              0.66            1.23                23/23
+       240   0.80              0.67            1.52                23/23
+```
+
+**At a hundred components the embedding takes the floor from 0.80 to 0.65 deg**,
+and the shuffled control degrades monotonically past it -- exactly what pure
+capacity does. Real signal flat while its control collapses is as clean a
+separation as this data affords.
+
+My first run of this used twelve components and I recorded it as a negative
+result. It was underfitting: the information is spread across many directions,
+not concentrated in the leading few.
+
+### Finding 58 — the embedding generalises to head positions the fit never saw
+
+The pose model is local, so it cannot extrapolate by construction. Repeating
+the same test with whole legs held out -- the fold being scored contains head
+positions no training frame visited:
+
+```
+predictors            median    P95   vs pose   improved
+none                    1.50   6.70      -10%       6/23
+pose                    1.36   6.43        0%       0/23
+pose+appearance         1.05   3.38       23%      20/23
+pose+shuffled           2.38   7.44      -74%       0/23
+```
+
+The local pose model collapses from 47% to 10% when asked about an unvisited
+position, which is expected. The embedding correction keeps working, improving
+20 of 23 sessions and beating its shuffled control in 23 of 23.
+
+This reconciles Finding 37, which measured appearance families overfitting and
+costing 18% under head motion. There the appearance mapping was fitted on a
+still-head calibration pass and asked about a moving one -- extrapolation from
+data with no head motion in it. Here it is fitted on frames that span head
+motion and asked about more of it. **Appearance features do not overfit head
+motion; they fail when fitted without any.**
+
+### Finding 59 — a correction fitted on other sessions entirely, and what it really uses
+
+Generalising across pose is not generalising across sessions, and only the
+second one ships. Holding out whole sessions, fitting on the rest, scoring on
+the held-out one (`scripts/check_appearance_transfer.py`), 29 sessions:
+
+```
+shape                median    P95   median gain   improved
+none                   1.46   6.47            0%      0/29
+pose, linear           1.37   4.49            6%     17/29
+pose, local            1.23   3.65           16%     24/29
+appearance, linear     0.92   1.81           37%     24/29
+appearance, local      1.15   2.91           21%     24/29
+appearance minus pose  1.26   5.36           13%     15/29
+shuffled control       1.49   6.34           -2%     15/29
+```
+
+**A linear model in the embedding, fitted on other sessions and applied
+unchanged, removes 37% of the median and 72% of the tail** -- P95 from 6.47 to
+1.81 deg. The shuffled control sits at -2% at every budget tested (20, 60 and
+120 components give 30%, 29% and 37% real against -1%, -6% and -2% shuffled),
+so this is not capacity.
+
+The fourth row is the one that says what is happening. Strip from the embedding
+everything a linear function of the six measured head axes can predict, and the
+gain falls from 37% to 13%. **Most of what the embedding contributes is head
+pose.** The finding is therefore not that appearance beats pose; it is that the
+embedding is a better coordinate for pose than the measured pose is.
+
+That explains Finding 53's transfer failure, and it explains why Finding 54
+found nothing. I looked for the instability in the recorded optics -- focal
+length, camera position and orientation -- and found no correlation. But the
+correction's input is not the optics; it is solvePnP's pose output, computed
+through a generic face model whose gain error Finding 51 already showed varies
+by a factor of 2.3 between sessions. A correction indexed by an unstable
+coordinate cannot transfer even when the response it encodes is stable. The
+embedding is computed from the normalised image and never touches that
+coordinate, so the same correction expressed in it survives the trip.
+
+Note that linear beats local in the embedding, 0.92 against 1.15, the reverse
+of the ordering in pose space. A local model in 120 dimensions is short of data;
+the embedding is already a rich nonlinear encoding, so a linear read of it has
+the capacity that a linear read of six pose numbers does not.
+
+### The budget, revised
+
+All on the neural ray at held head positions, still-head anchor removed:
+
+```
+1.46 deg   uncorrected
+1.37 deg   linear in measured head pose, fitted on other sessions
+1.23 deg   local in measured head pose, fitted on other sessions
+1.00 deg   the shipped per-session chain
+0.92 deg   linear in the embedding, fitted on other sessions
+0.80 deg   local in measured head pose, fitted inside the session
+0.65 deg   pose and embedding together, fitted inside the session
+0.57 deg   still head at the neutral pose
+```
+
+The interesting line is 0.92. It is fitted on recordings the session never saw,
+needs no calibration stage of its own, and lands close to what the current
+per-session chain achieves. That is worth a live test on its own.
+
+### What this does not establish
+
+Every session here is the same person and the same camera, so this is transfer
+across sittings, not across users. A population model is a different claim and
+this data cannot make it.
+
+The stage's target is always the screen centre, so all of it is measured at
+central gaze. Finding 25 found eccentricity has structure of its own, and
+nothing here says the correction holds when the user looks at a corner.
+
+The correction predicts the neural ray's error, upstream of the personal screen
+mapping. What it does to the final screen point after that mapping re-fits
+around it is not measured, and the mapping has absorbed upstream changes before.
+
+And it is fitted against one checkpoint's embedding. If the personal fine-tuned
+checkpoint from Finding 49 ever ships, these coefficients describe a model that
+no longer exists and have to be refitted.
+
+### Verification
+
+`ruff check` and `ruff format --check` pass on all ten scripts added today. The
+pre-existing lint failures elsewhere in `scripts/` are untouched. No application
+code was modified; every script reads the stored runs and writes only its own
+report.
+
+## 2026-09-07 (continued 3) — the embedding correction learned where the user was looking, not what the estimator does
+
+### Finding 60 — scoping Finding 59: it works at the centre and nowhere else
+
+Finding 59's correction was fitted on the centre-fixation stages of other
+sessions and removed 37% of the median head-motion error and 72% of the tail on
+a session it had never seen, with a shuffled control at -2%. The finding
+recorded two limits and left them open: everything was measured at central
+gaze, and everything was measured on the ray rather than on the point the user
+sees.
+
+The 25-point benchmark runs settle the first one. Same features, same neural
+ray, different stage, different day, and targets across the whole panel. The
+correction is fitted only on calibration centre-fixation stages, exactly as
+before, and then applied to benchmark frames where the user is looking
+anywhere (`scripts/check_benchmark_appearance_correction.py`). Both sides are
+anchored on each run's own median error, so a constant offset is credited to
+neither.
+
+```
+group           runs        none    corrected     shuffled   improved
+all               50   1.78/4.02  9.89/15.75    1.92/4.25       0/50
+moving head       22   2.61/6.75  9.23/14.63    2.83/7.33       0/22
+still head        28   1.37/2.96  10.12/16.15   1.49/3.14       0/28
+```
+
+**It fails on every one of fifty runs**, taking the median angular error from
+1.78 to 9.89 degrees. The shuffled control, meanwhile, sits at 1.92 -- barely
+worse than doing nothing. So this is not a capacity artefact; the model is
+confidently applying a large, wrong correction.
+
+The regional breakdown says exactly what it learned. On the 5x5 grid, by
+region, median across runs:
+
+```
+region                none   corrected
+standard-2-2          0.65        0.20     the centre of the screen
+confirmation-2-2      0.68        0.53
+standard-2-0          1.12       13.93
+standard-1-0          1.13       14.71
+standard-0-4          1.12       16.09
+```
+
+**The correction improves the centre by 69% and destroys everything else**,
+roughly in proportion to how far the target is from the middle. It learned the
+centre-gaze manifold, not a property of the estimator, and the further the eye
+goes from where it was trained the more confidently wrong it becomes.
+
+### Why this was predictable, and what it says about the shipped design
+
+The appearance embedding's job is to encode gaze direction; that is what the
+network computes it for. A model fitted on frames where the gaze never moves
+has no way to tell the part of the embedding that varies with head pose from
+the part that varies with gaze, so it attributes all of it to pose. Applied
+where the gaze has moved, it reads a different gaze as a different head
+position and corrects for a head that is not there.
+
+Finding 59's cross-session result was therefore real but confined: every frame
+on both sides of it was centre gaze, so the model was interpolating inside its
+training manifold the whole time. The 37% is a true measurement of a useless
+correction.
+
+This also retroactively justifies a design choice that had looked like a
+limitation. The shipped correction is indexed by measured head pose despite
+Finding 51 showing that coordinate's gain varies 2.3-fold between sessions, and
+Finding 59 showed the embedding is a more stable coordinate for the same
+physical quantity. But measured head pose has one property the embedding does
+not: **it is independent of where the user is looking.** A correction indexed by
+it can be fitted at one gaze direction and applied at another. That is worth
+more than stability, and it is why the centre-fixation stage can teach a pose
+correction at all.
+
+### What would be needed to use the embedding
+
+The embedding cannot be taught from a stage where gaze is constant. It needs
+training frames in which gaze and head pose vary independently, so that the fit
+can separate them -- which is precisely the protocol the parallel working copy
+adopted today after finding its own motion refinement confounded: the eyes
+track the target while the head moves independently on its own path. Its
+recorded 0.97 and 0.98 correlations between head and target position are the
+same confound seen from the other side.
+
+Until such a recording exists, the honest position is that the 6-DoF budget
+stands as Findings 50-56 left it, and the embedding is not a way to improve on
+it.
+
+### The budget, with Finding 59 withdrawn
+
+```
+1.46 deg   uncorrected, at held head positions
+1.23 deg   local in measured head pose, fitted on other sessions
+1.00 deg   the shipped per-session chain
+0.80 deg   local in measured head pose, fitted inside the session
+0.57 deg   still head at the neutral pose
+```
+
+The 0.92 line is gone. The 0.65 line -- pose and embedding together, fitted
+inside the session -- is not withdrawn, because it was measured on held-out
+blocks of a stage where gaze is constant on both sides of the split, but it
+inherits the same warning and should not be assumed to survive at eccentric
+gaze until it is tested there.
+
+### Verification
+
+`ruff check` and `ruff format --check` pass on all eleven scripts added today.
+No application code was modified.
+
+## 2026-09-07 (continued 4) — the missing data cannot be substituted, and under head motion the model family stops mattering
+
+### Finding 61 — adding the centre-fixation frames to the training set does not buy head-motion robustness
+
+Finding 58 offered a cheap reading of Finding 37: the appearance family fails
+under head motion because it is fitted on the 25-point pass, where the head is
+deliberately still, so it never sees its inputs move with anything but the eye.
+If that were the whole story the fix would cost nothing, since every
+calibration already records a centre-fixation stage full of head motion.
+
+Tested directly (`scripts/check_motion_frames_in_training.py`): fit the
+production families on the 25-point pass alone, then on the same pass plus the
+centre-fixation frames labelled with the centre target they were looking at,
+and score both on that session's own benchmark runs recorded minutes later.
+The added frames all carry one target, so their total weight is set as a
+multiple of one grid target's and swept rather than chosen.
+
+51 benchmark runs across 29 sessions, `ray-appearance-20`, pixels of per-target
+error:
+
+```
+weight of the added frames    still head      moving head
+grid only                     53.1 / 98.1   106.7 / 267.9
+x0.5                          49.0 / 97.6   113.5 / 268.3
+x1                            47.8 / 95.7   116.5 / 270.1
+x2                            48.7 / 94.0   113.2 / 272.4
+x4                            49.6 / 92.3   111.1 / 272.4
+```
+
+**It improves the still head by 8-10% and does nothing for the moving head**,
+if anything costing a few percent, at every weight tried. `ray-local-dense`
+behaves the same way (103.8 to 109.0 moving) and `ray-affine`, which barely
+uses appearance, does not move at all.
+
+So Finding 58's reconciliation is only half right. Head motion in the training
+set is not sufficient; it has to be head motion *at more than one gaze
+direction*. Frames where the eye is pinned to the centre teach the model about
+the centre, which is why the still-head numbers improve -- the centre target
+gets more data -- and why nothing else does. This is Finding 60's mechanism
+arriving from the other side, and it closes the door on substituting existing
+recordings for the missing one.
+
+### Finding 62 — with the head moving, the choice of screen model is worth nothing
+
+The same 51 runs, each family fitted on its session's own 25-point pass, no
+pose stage in the chain so the absolute numbers sit above production:
+
+```
+family               still head      moving head
+ray-affine         68.0 / 115.4   103.8 / 223.1
+ray-local          65.6 / 116.8   103.8 / 223.1
+ray-local-flex     66.1 / 115.4   103.8 / 223.1
+ray-local-dense    65.0 / 117.0   103.8 / 223.1
+ray-appearance-12  60.7 / 110.9   127.8 / 312.6
+ray-appearance-20  53.1 /  98.1   106.7 / 267.9
+```
+
+**Family choice is worth 22% with a still head and nothing at all once the head
+moves.** The appearance family is the clear winner still -- 53.1 against 68.0 --
+and under motion every family lands between 104 and 128 with the geometric ones
+indistinguishable from each other.
+
+This is Finding 37 confirmed on a much larger sample, and it sharpens what that
+finding meant. The appearance family does not merely lose its advantage under
+head motion; the entire model-selection machinery, which this project has spent
+weeks refining, is choosing between options that are equivalent in the
+condition that matters. The four geometric families coincide exactly on several
+runs because the local variants fall back to their affine base when a session's
+target coverage is thin, which is worth knowing separately.
+
+The corollary is that head-motion accuracy is not a screen-mapping problem at
+all. Whatever is limiting it sits upstream of the mapping, which is where
+Findings 50-56 put it.
+
+### Verification
+
+`ruff check` and `ruff format --check` pass on the twelve scripts added today.
+No application code was modified.
+
+## 2026-09-07 (continued 5) — the temporal filter is set well above its own frontier
+
+### Finding 63 — one parameter cuts the wander the user sees by 57% for one millisecond of lag
+
+The still-head half of the goal is limited by wander rather than bias, and a
+temporal filter is the only tool that acts on wander without touching the
+estimator. Production runs one-euro at min_cutoff 1.2, beta 0.012. Those
+numbers have never been measured against alternatives on real recordings.
+
+Every benchmark run stores the unfiltered point per frame, the point actually
+displayed, the target, real timestamps, and a phase label separating the
+settling after a target jump from the collection that follows. So candidates
+can be run causally over the same streams and scored on the two things that
+trade against each other (`scripts/check_filter_frontier.py`).
+
+The script's shipped-parameter candidate reproduces the stored displayed points
+to **0.03 px**, so the instrument is the production filter and not an
+approximation of it.
+
+45 benchmark runs, pixels, lag measured as the time to cover 90% of a target
+jump over and above what the unfiltered stream takes:
+
+```
+filter                    accuracy    P95   jitter   added lag   accurate   steadier
+mean 15                       54.4  120.8     14.5      +399ms      27/45      21/45
+median 15                     55.1  125.3     13.7      +234ms      25/45      14/45
+one-euro 0.1/0.012            55.6  135.8      7.8       +67ms      17/45      45/45
+one-euro 0.05/0.012           56.1  134.2      7.6       +67ms      17/45      45/45
+one-euro 0.1/0.004            56.3  130.3      5.1       +67ms      16/45      45/45
+one-euro 1.2/0.012 (shipped)  57.7  133.4     11.9       +66ms          -           -
+mean 9                        59.2  123.6     15.0      +225ms      23/45       1/45
+none                          64.7  124.2     25.2          0ms      21/45       0/45
+```
+
+**Dropping min_cutoff from 1.2 to 0.1 and beta from 0.012 to 0.004 takes the
+within-fixation wander from 11.9 px to 5.1 px, steadier in 45 runs out of 45,
+for one millisecond of extra lag on a target jump.**
+
+That it costs nothing in lag is not luck; it is how one-euro works. The filter
+widens its own cutoff in proportion to the signal's speed, so during a jump the
+beta term dominates and min_cutoff barely participates. min_cutoff governs
+behaviour while the eye is still, which is exactly where the wander lives and
+exactly where a low value belongs. The shipped 1.2 leaves most of that on the
+table.
+
+### The accuracy column is a coin flip, and that is the more interesting half
+
+No candidate reliably improves per-target accuracy. The best of them wins 27
+runs out of 45, and **not filtering at all wins 21 of 45** against the shipped
+filter. The pooled medians suggest otherwise -- 64.7 unfiltered against 57.7
+filtered -- but that gap is carried by a minority of runs, and the paired count
+is the honest test.
+
+The reason is structural. The benchmark scores each target by the median of the
+estimate over roughly 27 collected frames, which is itself an average over the
+same noise the filter removes. **The benchmark cannot see what the filter does.**
+It measures a statistic the user never experiences, and it is blind to the one
+the user stares at.
+
+That is worth stating plainly because the project's own GOOD bar -- median
+<= 20 px, P95 <= 45 px -- is built on that per-target median. A change that
+halves what the user sees moving would not move that number at all, and a
+change that improved it might do nothing for the cursor. Both halves of the
+goal need the jitter reported next to the accuracy, not folded into it.
+
+Heavy averaging is the exception: mean-15 does improve accuracy fairly
+reliably, 54.4 px and 27/45, but at +399 ms it produces a cursor that arrives
+after the user has looked away, and its jitter is worse than one-euro at a
+tenth of the lag.
+
+### What this does not establish
+
+These recordings contain no target jump between 60 and 200 px -- a 25-point
+grid on this panel puts its nearest neighbours some 300 px apart -- so every
+lag number here describes a large saccade. A low min_cutoff attenuates slow
+movement by construction, and reading or moving between nearby controls is
+made of exactly the movements this data cannot test. The parameter change is
+free on the evidence available and its cost, if any, sits precisely where the
+evidence stops.
+
+Finding 46 also matters here: about half the within-fixation wander is the eye
+genuinely drifting. Suppressing it is a legitimate choice for a cursor, but it
+is deliberately blinding the tracker to real movement, and an application that
+wants fixation dynamics rather than a pointer should not run this filter at
+all.
+
+### Verification
+
+`ruff check` and `ruff format --check` pass on the thirteen scripts added
+today. No application code was modified; the shipped filter parameters are
+unchanged, and this records what changing them would buy.
+
+## 2026-09-07 (continued 6) — the filter parameters become switchable, and the suite stops depending on this machine
+
+### The filter change, behind an environment switch rather than a new default
+
+Finding 63 measured that min_cutoff 0.1 with beta 0.004 takes the
+within-fixation wander from 11.9 px to 5.1 px, steadier in 45 recordings out of
+45, for one millisecond of extra lag on a target jump. That is a large win on
+the number the user actually watches.
+
+It is not the new default, for a reason the same finding records: no recording
+in this project contains a target jump smaller than 300 px, so nothing here can
+measure what a low steady-state cutoff does to reading or to moving between
+nearby controls, which is where a sluggish cursor would be felt. Shipping a
+comfort setting on evidence that stops exactly short of the comfort question
+would be the same mistake as every offline result in this log that a live
+session then contradicted.
+
+So `OPENGAZE_FILTER_MIN_CUTOFF` and `OPENGAZE_FILTER_BETA` override the
+defaults, per parameter rather than as one preset, so the whole measured trade
+curve can be walked live instead of choosing its answer in advance. A value
+that will not parse falls back to the shipped one rather than preventing
+startup. Every calibration and benchmark run already records the active filter
+parameters in its metadata, so a run made this way says so afterwards.
+
+A test encodes the mechanism, not just the plumbing: at a lower cutoff a held
+fixation must come out steadier while a saccade must not arrive later. If a
+future change ever makes the steadier setting also the slower one, that trade
+is gone and this catches it.
+
+### The regression suite was reading the developer's registry
+
+Running the full suite surfaced one failure,
+`test_saved_validated_measured_geometry_restores_derived_scale_and_bias`,
+expecting a camera anchor of (0, 178, 12.5) and getting (0, 178, 0). It
+reproduced with the day's work stashed, so it was not mine.
+
+`MainWindow` initialises its geometry controls from `QSettings("OpenGaze",
+"OpenGaze Desktop")` -- the Windows registry -- and fifteen values enter that
+way: screen size, camera gap, the three camera offsets, monitor and camera
+rotations. The test never set any of them, so its expected numbers were
+whatever the author's last live session had left behind. The 178 is a 33.6 cm
+screen with a 10 mm gap; the 12.5 is a lens depth offset saved on that machine
+and not on this one.
+
+**A test suite that reads the registry cannot verify anything.** Its result is a
+statement about the machine. With the settings redirected to a throwaway ini
+file the same test produces (0, 159.5, 0) -- the defaults declared in
+`eyetracker.config` -- which is the number the code actually computes.
+
+`tests/conftest.py` now performs that redirection for the whole session, and
+the test states its own preconditions instead of inheriting them. Setting
+`QSettings.setDefaultFormat` alone is not enough: the two-argument constructor
+still resolved to the native backend here, so the class the window imports is
+replaced with one that opens a file.
+
+424 tests pass, Ruff check and format pass across application and tests.
+`docs/ACCEPTANCE.md` carried "270 tests pass" as evidence for the Regression
+suite row; that row now records the count, the defect and the fact that earlier
+passing claims were not reproducible on a clean install.
+
+Worth noting what this does not say. No test was found to be asserting the
+wrong behaviour; one was found asserting the right behaviour with numbers only
+one machine could produce. But the same coupling applied to every main-window
+test, and it is the kind of thing that hides a real regression rather than
+inventing a false one.

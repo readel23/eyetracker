@@ -139,13 +139,45 @@ class ScreenConfig:
     min_overlay_confidence: float = 0.05
 
 
+# One Euro's steady-state cutoff decides how much of the estimate's
+# within-fixation wander reaches the cursor, and it barely affects how quickly
+# the cursor follows a saccade, because the filter widens its own cutoff in
+# proportion to the signal's speed. Measured over 45 benchmark runs
+# (docs/RESEARCH_LOG.md, Finding 63), min_cutoff 0.1 with beta 0.004 takes the
+# wander from 11.9 px to 5.1 px -- steadier in every one of the 45 -- for one
+# millisecond of extra lag on a target jump.
+#
+# Those values are not the default. The recordings that measured them contain no
+# target jump smaller than 300 px, and a low cutoff slows small movements by
+# construction, which is what reading and moving between nearby controls are
+# made of. That cost is real, unmeasured, and can only be judged live.
+def _filter_parameter(name: str, default: float) -> float:
+    """Read one filter constant from the environment, ignoring nonsense.
+
+    Per parameter rather than as a single preset, so the whole measured trade
+    curve can be walked live instead of choosing its answer in advance. A value
+    that will not parse falls back to the shipped one rather than preventing
+    startup: this is a comfort setting, not a correctness one.
+    """
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if 0.0 < value <= 100.0 else default
+
+
 @dataclass(frozen=True, slots=True)
 class FilteringConfig:
     enabled: bool = True
     backend: str = "one-euro"
-    min_cutoff: float = 1.2
+    min_cutoff: float = field(
+        default_factory=lambda: _filter_parameter("OPENGAZE_FILTER_MIN_CUTOFF", 1.2)
+    )
     # One Euro operates in physical millimeters, not display pixels.
-    beta: float = 0.012
+    beta: float = field(default_factory=lambda: _filter_parameter("OPENGAZE_FILTER_BETA", 0.012))
     derivative_cutoff: float = 1.0
     process_noise: float = 900.0
     measurement_noise: float = 225.0

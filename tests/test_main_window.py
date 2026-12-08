@@ -250,7 +250,12 @@ def test_saved_validated_measured_geometry_restores_derived_scale_and_bias(monke
     window = MainWindow(AppConfig())
     window.automatic_geometry.setChecked(False)
     window.camera_placement.setCurrentIndex(window.camera_placement.findData("bottom-center"))
+    # Stated here rather than inherited: these controls start from saved
+    # settings, so a test that leaves them alone is asserting something about
+    # the machine. A 33.6 cm screen with a 10 mm gap puts the anchor at 178 mm.
+    window.monitor_height.setValue(33.6)
     window.camera_gap.setValue(10.0)
+    window.camera_offset_z.setValue(12.5)
     saved = SimpleNamespace(
         offset_mm=np.asarray([0.0, 178.0, 12.5]),
         camera_rotation_deg=np.asarray([-4.1, 13.2, -4.3]),
