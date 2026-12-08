@@ -51,7 +51,7 @@ import numpy as np
 from eyetracker.vision.geometry import rotation_matrix_to_euler_degrees
 from eyetracker.vision.head_pose import SolvePnPHeadPoseEstimator
 
-DEFAULT_DATASET = Path(r"C:\Users\readel\PROGRAMMING\datasets\session_20260823_101118")
+DEFAULT_DATASET = Path(__file__).resolve().parents[1] / "datasets" / "session_20260823_101118"
 RIGID = SolvePnPHeadPoseEstimator.RIGID_POINT_POSITIONS
 LANDMARKS = SolvePnPHeadPoseEstimator.LANDMARK_INDICES[RIGID]
 CANONICAL = SolvePnPHeadPoseEstimator.MODEL_POINTS[RIGID]

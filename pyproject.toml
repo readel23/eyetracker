@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,8 +8,22 @@ version = "0.1.0"
 description = "Low-latency, local-first desktop eye-tracking research application"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Proprietary" }
-authors = [{ name = "OpenGaze" }]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "readel23" }]
+keywords = ["eye-tracking", "gaze-estimation", "webcam", "computer-vision", "mediapipe"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Intended Audience :: Developers",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Image Recognition",
+  "Topic :: Scientific/Engineering :: Human Machine Interfaces",
+]
 dependencies = [
   # 0.10.35 no longer publishes a stable Windows x86-64 wheel. 0.10.33 is
   # the newest stable AMD64 wheel with correct platform metadata.
@@ -31,6 +45,10 @@ dependencies = [
   "torch>=2.7,<3",
   "typing-extensions>=4.12,<5; python_version < '3.11'",
 ]
+
+[project.urls]
+Homepage = "https://github.com/readel23/eyetracker"
+Issues = "https://github.com/readel23/eyetracker/issues"
 
 [project.optional-dependencies]
 cpu = ["onnxruntime>=1.23,<2"]

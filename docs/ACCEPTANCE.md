@@ -80,7 +80,8 @@ with the intended user, physical camera, and monitor:
 
 ## Licensing boundary
 
-The application source is proprietary (see `LICENSE`) and model binaries are not redistributed.
+The application source is licensed under Apache-2.0 (see `LICENSE`) and model binaries are not
+redistributed.
 The downloader uses pinned, verified upstream artifacts and the third-party notices document
 their licenses.
 The ETH-XGaze checkpoint's model card itself notes uncertainty around legal status of weights
